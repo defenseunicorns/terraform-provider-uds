@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/defenseunicorns/terraform-provider-uds/compare/v0.9.0...v0.9.1) (2026-12-04)
+
+
+### Miscellaneous
+
+* **deps:** update zarf to v1.1.0 ([#410](https://github.com/defenseunicorns/terraform-provider-uds/issues/410)) ([dafb54c](https://github.com/defenseunicorns/terraform-provider-uds/commit/dafb54cf2b4ff98f4f409dabbab192dc6c06460c))
+
 ## [0.9.0](https://github.com/defenseunicorns/terraform-provider-uds/compare/v0.8.1...v0.9.0) (2026-11-18)
 
 
