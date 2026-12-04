@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Defense-Unicorns-Commercial
 
 resource "uds_package" "init_with_git_server" {
-  source              = "oci://ghcr.io/zarf-dev/packages/v1beta1/init:v1.0.1"
+  source              = "oci://ghcr.io/zarf-dev/packages/v1beta1/init:v1.1.0"
   optional_components = ["git-server"]
 
   signature_verification = {

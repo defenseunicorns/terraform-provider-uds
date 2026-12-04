@@ -21,7 +21,7 @@ locals {
   uds_package_flavor = "upstream"
 
   # renovate: datasource=docker depName=ghcr.io/zarf-dev/packages/v1beta1/init versioning=semver
-  zarf_init_version = "v1.0.1"
+  zarf_init_version = "v1.1.0"
 
   # renovate: datasource=docker depName=ghcr.io/defenseunicorns/packages/uds/core-crds versioning=semver extractVersion=^(?<version>.*)-upstream$
   uds_core_crds_version = "1.17.2"
