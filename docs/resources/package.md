@@ -22,7 +22,7 @@ This example verifies the Zarf init package, then deploys another package with s
 
 ```terraform
 resource "uds_package" "init" {
-  source = "oci://ghcr.io/zarf-dev/packages/v1beta1/init:v1.0.1"
+  source = "oci://ghcr.io/zarf-dev/packages/v1beta1/init:v1.1.0"
 
   signature_verification = {
     keyless = {
@@ -146,7 +146,7 @@ Use `optional_components` to select optional components declared by the package.
 
 ```terraform
 resource "uds_package" "init_with_git_server" {
-  source              = "oci://ghcr.io/zarf-dev/packages/v1beta1/init:v1.0.1"
+  source              = "oci://ghcr.io/zarf-dev/packages/v1beta1/init:v1.1.0"
   optional_components = ["git-server"]
 
   signature_verification = {
@@ -343,7 +343,7 @@ import {
 }
 
 resource "uds_package" "init" {
-  source = "oci://ghcr.io/zarf-dev/packages/v1beta1/init:v1.0.1"
+  source = "oci://ghcr.io/zarf-dev/packages/v1beta1/init:v1.1.0"
 
   signature_verification = {
     keyless = {
