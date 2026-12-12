@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Defense-Unicorns-Commercial
 
 [tools]
-go = "1.27.4"
+go = "1.27.5"
 node = "26.14.0"
 hk = "2.15.0"
 golangci-lint = "2.15.0"
