@@ -57,11 +57,12 @@ tasks:
     description: "Create the test cluster and run acceptance tests"
     actions:
       - task: test-tasks:setup-cluster
-      - task: test-tasks:acc
+      - task: test-acc-reuse
 
   - name: test-acc-reuse
     description: "Run acceptance tests against the existing test cluster"
     actions:
+      - task: build
       - task: test-tasks:acc
 
   - name: setup-cluster

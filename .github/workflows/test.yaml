@@ -60,9 +60,6 @@ jobs:
           install: true
           cache: true
 
-      - name: Configure Provider Development Overrides
-        run: uds run configure
-
       - name: Acceptance tests
         run: uds run test-acc
 

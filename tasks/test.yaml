@@ -6,12 +6,12 @@ tasks:
   - name: all
     description: "Run tests across all Go packages (acceptance tests are compiled but skipped)"
     actions:
-      - cmd: go test -v -cover -timeout=120s -parallel=10 ./...
+      - cmd: go test -tags=disable_grpc_modules -v -cover -timeout=120s -parallel=10 ./...
 
   - name: unit
     description: "Run unit tests in internal packages"
     actions:
-      - cmd: go test -v -cover -timeout 10m ./internal/...
+      - cmd: go test -tags=disable_grpc_modules -v -cover -timeout 10m ./internal/...
 
   - name: setup-cluster
     description: "Create the local k3d/UDS test cluster"
@@ -36,4 +36,4 @@ tasks:
             TF_ACC_TERRAFORM_PATH="$TF_BIN" \
             TF_ACC_PROVIDER_NAMESPACE=hashicorp \
             TF_ACC_PROVIDER_HOST=registry.opentofu.org \
-            go test -v -cover -timeout 10m ./test/acc/...
+            go test -tags=disable_grpc_modules -v -cover -timeout 10m ./test/acc/...

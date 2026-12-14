@@ -14,6 +14,7 @@ import (
 	server "github.com/hashicorp/terraform-plugin-framework/providerserver"
 	zarfCLI "github.com/zarf-dev/zarf/src/cmd"
 	zarfConfig "github.com/zarf-dev/zarf/src/config"
+	_ "modernc.org/sqlite" // Register the driver for embedded Syft's RPM database cataloger.
 
 	"github.com/defenseunicorns/terraform-provider-uds/internal/fixzarf"
 	"github.com/defenseunicorns/terraform-provider-uds/internal/provider"

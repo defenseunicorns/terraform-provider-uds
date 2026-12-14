@@ -2,6 +2,8 @@ version: "2"
 run:
   concurrency: 8
   allow-parallel-runners: true
+  build-tags:
+    - disable_grpc_modules
 linters:
   default: fast
   enable:
