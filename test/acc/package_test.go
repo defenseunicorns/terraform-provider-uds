@@ -6,7 +6,6 @@ package acc
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -306,14 +305,10 @@ func checkMutableDigestPackage(expectedDigest *string, expectedVariant string) r
 		if err != nil {
 			return err
 		}
-		deployedPackageRef := zarfState.DeployedPackage{Name: "mutable-digest"}
-		secret, err := clientset.CoreV1().Secrets(zarfState.ZarfNamespaceName).Get(context.Background(), deployedPackageRef.GetSecretName(), metav1.GetOptions{})
+		c := &zarfCluster.Cluster{Clientset: clientset}
+		deployedPackage, err := c.GetDeployedPackage(context.Background(), "mutable-digest")
 		if err != nil {
-			return fmt.Errorf("failed to get mutable digest package state secret: %w", err)
-		}
-		var deployedPackage zarfState.DeployedPackage
-		if err := json.Unmarshal(secret.Data["data"], &deployedPackage); err != nil {
-			return fmt.Errorf("failed to decode mutable digest package state: %w", err)
+			return fmt.Errorf("failed to get mutable digest deployment record: %w", err)
 		}
 		if deployedPackage.Digest != digest {
 			return fmt.Errorf("expected deployed digest %q, got %q", digest, deployedPackage.Digest)
