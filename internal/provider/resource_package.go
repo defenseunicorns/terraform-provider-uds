@@ -42,7 +42,7 @@ import (
 	udsValidator "github.com/defenseunicorns/terraform-provider-uds/internal/provider/validator"
 
 	zarfAPI "github.com/zarf-dev/zarf/src/api"
-	"github.com/zarf-dev/zarf/src/api/v1alpha1"
+	"github.com/zarf-dev/zarf/src/api/v1beta1"
 	"github.com/zarf-dev/zarf/src/pkg/ocischeme"
 	zarfPackager "github.com/zarf-dev/zarf/src/pkg/packager"
 	zarfFilters "github.com/zarf-dev/zarf/src/pkg/packager/filters"
@@ -59,6 +59,45 @@ var (
 	errDuplicatePackage      = errors.New("package already exists")
 	errPackageExistenceCheck = errors.New("failed to check for existing package")
 )
+
+// deployedPackageIdentity is authoritative only after the returned Zarf state
+// has been checked against the resource ID.
+type deployedPackageIdentity struct {
+	ID        string
+	Name      string
+	Namespace string
+	Package   zarfState.DeployedPackage
+}
+
+type remoteIdentityError struct{ reason string }
+
+func (e *remoteIdentityError) Error() string { return e.reason }
+
+// packageAbsentError marks a confirmed remote absence separately from a lookup
+// failure so lifecycle callers can preserve their distinct state semantics.
+type packageAbsentError struct{}
+
+func (e *packageAbsentError) Error() string { return "deployed package was not found" }
+
+type stateIdentityError struct{ reason string }
+
+func (e *stateIdentityError) Error() string { return e.reason }
+
+type canonicalNameMismatchError struct {
+	deployedName  string
+	canonicalName string
+	namespace     string
+}
+
+func (e *canonicalNameMismatchError) Error() string {
+	return fmt.Sprintf("deployed package name %q does not match package-defined name %q from the configured source", e.deployedName, e.canonicalName)
+}
+
+type canonicalSourceError struct{}
+
+func (e *canonicalSourceError) Error() string {
+	return "could not load source package metadata needed to verify its package-defined name"
+}
 
 // deploymentAttemptedError marks failures after packager.Deploy was invoked
 // without changing the error text shown to users.
@@ -281,13 +320,13 @@ func (r *PackageResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				Computed:            true,
 			},
 			"signature_verification": schema.SingleNestedAttribute{
-				MarkdownDescription: "Signature verification configuration. Omit to use defaults (verification enabled, no key).",
+				MarkdownDescription: "Signature verification configuration. Verification is enabled by default and requires `public_key` or `keyless`. Set `verify` to `false` to skip verification.",
 				Optional:            true,
 				Computed:            true,
 				Default:             objectdefault.StaticValue(defaultSignatureVerification),
 				Attributes: map[string]schema.Attribute{
 					"verify": schema.BoolAttribute{
-						MarkdownDescription: "When true, verify the signature of a signed UDS package. When false, skip package signature verification.",
+						MarkdownDescription: "When true, require a signed UDS package and verify its signature using `public_key` or `keyless`. When false, skip package signature verification.",
 						Optional:            true,
 						Computed:            true,
 						Default:             booldefault.StaticBool(true),
@@ -352,7 +391,7 @@ func (r *PackageResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			},
 			"metadata": &schema.SingleNestedAttribute{
 				Computed:            true,
-				MarkdownDescription: "Metadata retrieved from the UDS package (zarf.yaml).",
+				MarkdownDescription: "Package metadata and deployment information retrieved from Zarf.",
 				Attributes: map[string]schema.Attribute{
 					"name": &schema.StringAttribute{
 						Computed:            true,
@@ -368,7 +407,7 @@ func (r *PackageResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					},
 					"status": &schema.StringAttribute{
 						Computed:            true,
-						MarkdownDescription: "Deployment status of the UDS package.",
+						MarkdownDescription: "Deployment status of the UDS package. Possible values are Succeeded, Failed, Deploying, and Unknown.",
 					},
 					"generation": &schema.Int64Attribute{
 						Computed:            true,
@@ -381,7 +420,7 @@ func (r *PackageResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				},
 			},
 			"vars": schema.SetNestedAttribute{
-				MarkdownDescription: "UDS package variables to set.",
+				MarkdownDescription: "UDS package variables to set. Zarf v1beta1 packages do not support variables; use values instead.",
 				Optional:            true,
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
@@ -403,7 +442,7 @@ func (r *PackageResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				},
 			},
 			"sensitive_vars": schema.SetNestedAttribute{
-				MarkdownDescription: "Sensitive UDS package variables to set.",
+				MarkdownDescription: "Sensitive UDS package variables to set. Zarf v1beta1 packages do not support variables; use sensitive_values instead.",
 				Optional:            true,
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
@@ -461,11 +500,11 @@ func (r *PackageResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				Sensitive:           true,
 			},
 			"values": schema.DynamicAttribute{
-				MarkdownDescription: "[Alpha] Zarf package values to apply at deploy time. Packages with a values schema are validated against that schema. Cannot be used with component blocks.",
+				MarkdownDescription: "[Alpha] Zarf package values to apply during deployment and removal. Packages with a values schema are validated against that schema during deployment. Cannot be used with component blocks.",
 				Optional:            true,
 			},
 			"sensitive_values": schema.DynamicAttribute{
-				MarkdownDescription: "[Alpha] Sensitive Zarf package values to apply at deploy time. Packages with a values schema are validated against that schema. Values are redacted from Terraform/OpenTofu output. Cannot be used with component blocks.",
+				MarkdownDescription: "[Alpha] Sensitive Zarf package values to apply during deployment and removal. Packages with a values schema are validated against that schema during deployment. Values are redacted from Terraform/OpenTofu output. Cannot be used with component blocks.",
 				Optional:            true,
 				Sensitive:           true,
 			},
@@ -701,33 +740,24 @@ func (r *PackageResource) Read(ctx context.Context, req resource.ReadRequest, re
 	timeoutCtx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 
-	packageNamespace, packageName, err := parsePackageID(data.ID.ValueString())
-	if err != nil {
-		resp.Diagnostics.AddError(
-			"Error parsing package ID",
-			"Failed to parse package ID: "+err.Error(),
-		)
-		return
-	}
-
-	deployedPackage, found, err := r.getDeployedPackage(timeoutCtx, packageName, packageNamespace)
-	if err != nil {
-		resp.Diagnostics.AddError(
-			"Error getting deployed package",
-			lifecycleErrorDetail(timeoutCtx, "read", err),
-		)
-		return
-	}
-	if !found {
+	identity, err := r.lookupVerifiedDeployedPackage(timeoutCtx, data.ID.ValueString())
+	var absentErr *packageAbsentError
+	if errors.As(err, &absentErr) {
 		resp.Diagnostics.AddWarning(
 			"Deployed package not found",
-			"Could not find deployed package with namespace "+packageNamespace+" and name "+packageName+" - removing resource",
+			"Could not find the deployed package identified by state - removing resource",
 		)
 		resp.State.RemoveResource(timeoutCtx)
 		return
 	}
-
-	resp.Diagnostics.Append(populateStateFromDeployedPackage(&data, deployedPackage)...)
+	if err != nil {
+		resp.Diagnostics.AddError(
+			"Deployed package identity could not be verified",
+			identityErrorDetail(err),
+		)
+		return
+	}
+	resp.Diagnostics.Append(populateStateFromDeployedPackage(&data, identity.Package)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -794,13 +824,31 @@ func (r *PackageResource) Update(ctx context.Context, req resource.UpdateRequest
 	timeoutCtx, cancel := context.WithTimeout(operationCtx, updateTimeout)
 	defer cancel()
 
-	plan, err = r.deployAsNewOrUpdate(timeoutCtx, plan, oldPlan)
+	identity, err := r.lookupVerifiedDeployedPackage(timeoutCtx, oldPlan.ID.ValueString())
+	var absentErr *packageAbsentError
+	if errors.As(err, &absentErr) {
+		resp.Diagnostics.AddError("Deployed package not found", "The package recorded in state no longer exists. Update is blocked to avoid deploying a different package identity.")
+		return
+	}
+	if err != nil {
+		resp.Diagnostics.AddError("Deployed package identity could not be verified", identityErrorDetail(err))
+		return
+	}
+	if err := r.verifyCanonicalPackageName(timeoutCtx, plan, identity); err != nil {
+		resp.Diagnostics.AddAttributeError(path.Root("source"), canonicalIdentitySummary(err), canonicalIdentityDetail(err))
+		return
+	}
+
+	plan, err = r.deployAsNewOrUpdate(timeoutCtx, plan, oldPlan, identity)
 	if !plan.Name.IsNull() && !plan.Name.IsUnknown() {
 		operationCtx = logging.WithPackageContext(operationCtx, "update", plan.Name.ValueString(), plan.Namespace.ValueString())
 	}
 	if err != nil {
 		var optErr *optionalComponentsValidationError
-		if errors.As(err, &optErr) {
+		var canonicalErr *canonicalNameMismatchError
+		if errors.As(err, &canonicalErr) {
+			resp.Diagnostics.AddAttributeError(path.Root("source"), canonicalIdentitySummary(err), canonicalIdentityDetail(err))
+		} else if errors.As(err, &optErr) {
 			resp.Diagnostics.AddAttributeError(path.Root("optional_components"), "Invalid optional components", optErr.Error())
 		} else {
 			resp.Diagnostics.AddError(
@@ -869,53 +917,33 @@ func (r *PackageResource) Delete(ctx context.Context, req resource.DeleteRequest
 
 	timeoutCtx, cancel := context.WithTimeout(operationCtx, deleteTimeout)
 	defer cancel()
-	timeoutCtx = r.withOCISchemeNegotiator(timeoutCtx)
-
+	lookupCtx, lookupCancel := withClusterTimeout(timeoutCtx)
+	defer lookupCancel()
+	identity, err := r.lookupVerifiedDeployedPackage(lookupCtx, data.ID.ValueString())
+	var absentErr *packageAbsentError
+	if errors.As(err, &absentErr) {
+		operationCompleted = true
+		return
+	}
+	if err != nil {
+		resp.Diagnostics.AddError("Deployed package identity could not be verified", identityErrorDetail(err))
+		return
+	}
+	definition, err := identity.Package.Definition()
+	if err != nil {
+		resp.Diagnostics.AddError("Deployed package definition could not be loaded", "The deployed package does not contain a readable package definition.")
+		return
+	}
+	removeValues, err := packageValuesFromModel(data, "removal")
+	if err != nil {
+		resp.Diagnostics.AddError("Package removal values are invalid", err.Error())
+		return
+	}
 	clusterCtx, clusterCancel := withClusterTimeout(timeoutCtx)
 	defer clusterCancel()
 	c, err := r.cluster.NewWithWait(clusterCtx)
 	if err != nil {
-		resp.Diagnostics.AddError(
-			"Could not connect to cluster",
-			lifecycleErrorDetail(timeoutCtx, "delete", err),
-		)
-		return
-	}
-
-	tmpDir, err := os.MkdirTemp("", "uds-package-verify-*")
-	if err != nil {
-		resp.Diagnostics.AddError(
-			"Temp dir error",
-			"Could not create temp dir for package verification: "+err.Error(),
-		)
-		return
-	}
-	defer os.RemoveAll(tmpDir)
-
-	verifyBlobOpts, err := buildVerifyBlobOptions(timeoutCtx, data, tmpDir)
-	if err != nil {
-		resp.Diagnostics.AddError(
-			"Verification config error",
-			"Could not build verification options: "+err.Error(),
-		)
-		return
-	}
-
-	packageName := data.Name.ValueString()
-	loadOpts := zarfPackager.LoadOptions{
-		Filter:               r.packageFilter.ForRemove([]string{}),
-		Architecture:         getArchitecture(data, *r.providerConfig),
-		VerifyBlobOptions:    verifyBlobOpts,
-		VerificationStrategy: layout.VerifyNever,
-		CachePath:            r.providerConfig.ZarfCachePath,
-	}
-
-	pkg, err := r.packager.GetPackageFromSourceOrCluster(timeoutCtx, c, packageName, data.Namespace.ValueString(), loadOpts)
-	if err != nil {
-		resp.Diagnostics.AddError(
-			"Error loading package",
-			lifecycleErrorDetail(timeoutCtx, "delete", err),
-		)
+		resp.Diagnostics.AddError("Could not connect to cluster", lifecycleErrorDetail(timeoutCtx, "delete", err))
 		return
 	}
 
@@ -928,11 +956,14 @@ func (r *PackageResource) Delete(ctx context.Context, req resource.DeleteRequest
 		return
 	}
 	removeOpt := zarfPackager.RemoveOptions{
-		NamespaceOverride: data.Namespace.ValueString(),
-		Cluster:           c,
-		Timeout:           zarfTimeout,
+		RemoveConfig: zarfPackager.RemoveConfig{
+			NamespaceOverride: identity.Namespace,
+			Values:            removeValues,
+		},
+		Cluster: c,
+		Timeout: zarfTimeout,
 	}
-	if err := r.packager.Remove(timeoutCtx, pkg, removeOpt); err != nil {
+	if err := r.packager.Remove(timeoutCtx, definition, removeOpt); err != nil {
 		resp.Diagnostics.AddError(
 			"Error removing package",
 			lifecycleErrorDetail(timeoutCtx, "delete", err),
@@ -974,7 +1005,24 @@ func (r *PackageResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 
 	plan = normalizeOptionalComponentsPlan(config, plan)
 	validatePackageOnPlan := r.providerConfig == nil || r.providerConfig.ValidatePackagesOnPlan
+	var priorIdentity *deployedPackageIdentity
 	if validatePackageOnPlan {
+		if !req.State.Raw.IsNull() {
+			var state PackageResourceModel
+			resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			identity, complete, err := validatePriorStateIdentity(state)
+			if err != nil {
+				resp.Diagnostics.AddError("Prior package state is inconsistent", identityErrorDetail(err))
+				return
+			}
+			if complete {
+				priorIdentity = &identity
+			}
+		}
+
 		resolvedDigest, err := r.resolvePackageSourceDigest(ctx, plan)
 		if err != nil {
 			resp.Diagnostics.AddAttributeError(
@@ -1015,7 +1063,9 @@ func (r *PackageResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 		valueValidationPlan := plan
 		valueValidationPlan.Values = config.Values
 		valueValidationPlan.SensitiveValues = config.SensitiveValues
-		checks := r.runPackagePlanChecks(ctx, valueValidationPlan)
+		valueValidationPlan.Vars = config.Vars
+		valueValidationPlan.SensitiveVars = config.SensitiveVars
+		checks := r.runPackagePlanChecks(ctx, valueValidationPlan, priorIdentity)
 		if checks.LoadErr != nil {
 			resp.Diagnostics.AddAttributeError(
 				path.Root("source"),
@@ -1042,6 +1092,14 @@ func (r *PackageResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 		}
 		if checks.ValuesErr != nil {
 			resp.Diagnostics.AddError("Invalid package value", checks.ValuesErr.Error())
+			return
+		}
+		if checks.VariablesErr != nil {
+			resp.Diagnostics.AddError("Package variables are not supported", checks.VariablesErr.Error())
+			return
+		}
+		if checks.CanonicalNameErr != nil {
+			resp.Diagnostics.AddAttributeError(path.Root("source"), canonicalIdentitySummary(checks.CanonicalNameErr), canonicalIdentityDetail(checks.CanonicalNameErr))
 			return
 		}
 	}
@@ -1240,15 +1298,19 @@ func (r *PackageResource) verifyPackageSignature(ctx context.Context, model Pack
 		return err
 	}
 
-	verifyOpts := zarfSigning.DefaultVerifyBlobOptions()
-	if verifyBlobOpts != nil {
-		verifyOpts = *verifyBlobOpts
+	if verifyBlobOpts == nil {
+		return errors.New("`verify = true` requires `public_key` or `keyless`; set `verify = false` to skip signature verification")
 	}
+
+	if !pkgLayout.IsSigned() {
+		return errors.New("package is unsigned but signature verification material is configured")
+	}
+
 	verifyPackageSignatureFunc := r.verifyPackageSignatureFunc
 	if verifyPackageSignatureFunc == nil {
 		verifyPackageSignatureFunc = defaultPackageSignatureVerifier
 	}
-	verifyErr := verifyPackageSignatureFunc(ctx, pkgLayout, verifyOpts)
+	verifyErr := verifyPackageSignatureFunc(ctx, pkgLayout, *verifyBlobOpts)
 	return handleVerifyResult(ctx, verifyErr, pkgLayout.IsSigned(), enforceSignatureVerification)
 }
 
@@ -1288,16 +1350,49 @@ func getEffectiveSignatureVerification(ctx context.Context, model PackageResourc
 	return sig.Verify.ValueBool()
 }
 
-func (r *PackageResource) removeComponents(ctx context.Context, plan PackageResourceModel, componentsToRemove []string) error {
+func (r *PackageResource) removeComponents(ctx context.Context, plan PackageResourceModel, componentsToRemove []string, identity deployedPackageIdentity, pkg zarfAPI.Package) error {
 	if len(componentsToRemove) == 0 {
 		return nil
 	}
 
 	ctx = r.withOCISchemeNegotiator(ctx)
 
-	namespaceOverride := plan.Namespace.ValueString()
+	if err := verifyCanonicalName(pkg.Metadata.Name, identity); err != nil {
+		return err
+	}
 
-	// get a reference to the k8s cluster
+	// Check if any of the components provided are 'required' and remove them from the list of components we are removing
+	// NOTE: Just because a component block is removed from the resource spec doesn't mean it wasn't deployed. Zarf components that are marked as 'required' should not be removed
+	newComponentsToRemove := []string{}
+	requiredComponents := make(map[string]bool, len(pkg.Components))
+	for _, component := range pkg.Components {
+		requiredComponents[component.Name] = !component.Optional
+	}
+	for _, componentName := range componentsToRemove {
+		if requiredComponents[componentName] {
+			// we are trying to remove a required component, don't do that...
+			continue
+		}
+		newComponentsToRemove = append(newComponentsToRemove, componentName)
+	}
+
+	return r.removeSelectedComponents(ctx, plan, plan.Namespace.ValueString(), pkg, newComponentsToRemove)
+}
+
+func (r *PackageResource) removeSelectedComponents(ctx context.Context, plan PackageResourceModel, namespaceOverride string, pkg zarfAPI.Package, componentsToRemove []string) error {
+	if len(componentsToRemove) == 0 {
+		return nil
+	}
+	removeValues, err := packageValuesFromModel(plan, "removal")
+	if err != nil {
+		return err
+	}
+	// Filter a copy of the verified definition; never fetch the mutable source again.
+	pkg, err = zarfFilters.Apply(pkg, r.packageFilter.ForRemove(componentsToRemove))
+	if err != nil {
+		return fmt.Errorf("could not filter components for removal: %w", err)
+	}
+
 	clusterCtx, cancel := withClusterTimeout(ctx)
 	defer cancel()
 	zarfCluster, err := r.cluster.NewWithWait(clusterCtx)
@@ -1305,63 +1400,7 @@ func (r *PackageResource) removeComponents(ctx context.Context, plan PackageReso
 		return fmt.Errorf("could not connect to cluster: %w", err)
 	}
 
-	// get a reference to the ZarfPackage
-	packageSource, err := getPackageSource(plan, *r.providerConfig)
-	if err != nil {
-		return fmt.Errorf("could not get package source: %w", err)
-	}
-	remoteOptions, err := r.getPackageSourceRemoteOptions(ctx, packageSource)
-	if err != nil {
-		return err
-	}
-	packageSource, err = pinOCISourceToDigest(packageSource, r.plannedSourceDigest(plan.SourceDigest))
-	if err != nil {
-		return err
-	}
-	loadOpts := zarfPackager.LoadOptions{
-		Architecture:  getArchitecture(plan, *r.providerConfig),
-		Filter:        r.packageFilter.ForRemove(componentsToRemove),
-		CachePath:     r.providerConfig.ZarfCachePath,
-		RemoteOptions: remoteOptions,
-	}
-	pkg, err := r.packager.GetPackageFromSourceOrCluster(ctx, zarfCluster, packageSource, namespaceOverride, loadOpts)
-	if err != nil {
-		return fmt.Errorf("could not load package: %w", err)
-	}
-
-	// Check if any of the components provided are 'required' and remove them from the list of components we are removing
-	// NOTE: Just because a component block is removed from the resource spec doesn't mean it wasn't deployed. Zarf components that are marked as 'required' should not be removed
-	foundRequired := false
-	newComponentsToRemove := []string{}
-	for _, componentName := range componentsToRemove {
-		zComponent, found := findPackageComponent(pkg.AsV1alpha1().Components, componentName)
-		if found && zComponent.Required != nil && *zComponent.Required {
-			// we are trying to remove a required component, don't do that...
-			foundRequired = true
-			continue
-		}
-		newComponentsToRemove = append(newComponentsToRemove, componentName)
-	}
-
-	// Fetch a new zarfPackage from the cluster, with a new filter of components
-	if foundRequired {
-		if len(newComponentsToRemove) == 0 {
-			// All requested components were required; nothing safe to remove.
-			return nil
-		}
-		loadOpts := zarfPackager.LoadOptions{
-			Architecture:  getArchitecture(plan, *r.providerConfig),
-			Filter:        r.packageFilter.ForRemove(newComponentsToRemove),
-			CachePath:     r.providerConfig.ZarfCachePath,
-			RemoteOptions: remoteOptions,
-		}
-
-		pkg, err = r.packager.GetPackageFromSourceOrCluster(ctx, zarfCluster, packageSource, namespaceOverride, loadOpts)
-		if err != nil {
-			return fmt.Errorf("could not load package: %w", err)
-		}
-	}
-	for _, component := range newComponentsToRemove {
+	for _, component := range componentsToRemove {
 		logging.ComponentSelected(ctx, component)
 	}
 
@@ -1370,9 +1409,12 @@ func (r *PackageResource) removeComponents(ctx context.Context, plan PackageReso
 		return fmt.Errorf("insufficient time remaining before component removal: %w", err)
 	}
 	removeOpt := zarfPackager.RemoveOptions{
-		Cluster:           zarfCluster,
-		Timeout:           zarfTimeout,
-		NamespaceOverride: namespaceOverride,
+		RemoveConfig: zarfPackager.RemoveConfig{
+			NamespaceOverride: namespaceOverride,
+			Values:            removeValues,
+		},
+		Cluster: zarfCluster,
+		Timeout: zarfTimeout,
 	}
 	if err := r.packager.Remove(ctx, pkg, removeOpt); err != nil {
 		return fmt.Errorf("could not remove components from package: %w", err)
@@ -1408,6 +1450,88 @@ func (r *PackageResource) getDeployedPackage(ctx context.Context, name string, n
 	return *pkg, true, nil
 }
 
+func (r *PackageResource) lookupVerifiedDeployedPackage(ctx context.Context, id string) (deployedPackageIdentity, error) {
+	namespace, name, err := parsePackageID(id)
+	if err != nil {
+		return deployedPackageIdentity{}, &remoteIdentityError{reason: "resource state contains an invalid package ID"}
+	}
+	pkg, found, err := r.getDeployedPackage(ctx, name, namespace)
+	if err != nil {
+		return deployedPackageIdentity{}, &remoteIdentityError{reason: "could not retrieve the deployed package from the cluster"}
+	}
+	if !found {
+		return deployedPackageIdentity{}, &packageAbsentError{}
+	}
+	definition, err := pkg.Definition()
+	if err != nil {
+		return deployedPackageIdentity{}, &remoteIdentityError{reason: "the deployed package does not contain a readable package definition"}
+	}
+	if pkg.Name != name || pkg.NamespaceOverride != namespace || definition.Metadata.Name != pkg.Name {
+		return deployedPackageIdentity{}, &remoteIdentityError{reason: "the deployed package returned by the cluster does not match the identity recorded in state"}
+	}
+	return deployedPackageIdentity{ID: id, Name: name, Namespace: namespace, Package: pkg}, nil
+}
+
+func validatePriorStateIdentity(data PackageResourceModel) (deployedPackageIdentity, bool, error) {
+	if data.ID.IsNull() || data.ID.IsUnknown() || data.Name.IsNull() || data.Name.IsUnknown() || data.Namespace.IsUnknown() {
+		return deployedPackageIdentity{}, false, nil
+	}
+	namespace, name, err := parsePackageID(data.ID.ValueString())
+	if err != nil || data.Name.ValueString() != name || data.Namespace.ValueString() != namespace {
+		return deployedPackageIdentity{}, false, &stateIdentityError{reason: "the package ID, computed name, and namespace in prior state do not describe the same deployed package"}
+	}
+	return deployedPackageIdentity{ID: data.ID.ValueString(), Name: name, Namespace: namespace}, true, nil
+}
+
+func (r *PackageResource) verifyCanonicalPackageName(ctx context.Context, model PackageResourceModel, identity deployedPackageIdentity) error {
+	pkgLayout, err := r.loadPackageLayoutForInspection(ctx, model)
+	if pkgLayout != nil {
+		defer pkgLayout.Cleanup()
+	}
+	if err != nil {
+		return &canonicalSourceError{}
+	}
+	return verifyCanonicalName(pkgLayout.Definition().Metadata.Name, identity)
+}
+
+func verifyCanonicalName(canonicalName string, identity deployedPackageIdentity) error {
+	if canonicalName != identity.Name {
+		return &canonicalNameMismatchError{deployedName: identity.Name, canonicalName: canonicalName, namespace: identity.Namespace}
+	}
+	return nil
+}
+
+func identityErrorDetail(err error) string {
+	var stateErr *stateIdentityError
+	if errors.As(err, &stateErr) {
+		return stateErr.Error()
+	}
+	var remoteErr *remoteIdentityError
+	if errors.As(err, &remoteErr) {
+		return fmt.Sprintf(
+			"The deployed package identity could not be safely verified: %s. No package mutation was performed.",
+			remoteErr.Error(),
+		)
+	}
+	return "The deployed package identity could not be safely verified. No package mutation was performed."
+}
+
+func canonicalIdentitySummary(err error) string {
+	var mismatch *canonicalNameMismatchError
+	if errors.As(err, &mismatch) {
+		return "Cannot manage package whose deployed name differs from its package-defined name"
+	}
+	return "Cannot verify package-defined name"
+}
+
+func canonicalIdentityDetail(err error) string {
+	var mismatch *canonicalNameMismatchError
+	if errors.As(err, &mismatch) {
+		return fmt.Sprintf("The deployed package is named %q in namespace %q, but the configured source defines the package name as %q. Managing it could target a different Zarf package identity. Follow the package-alias migration procedure, then import the package-defined identity. If provisional state must be removed while preserving the workload, remove the resource from configuration and use `tofu state rm`; do not destroy the package.", mismatch.deployedName, mismatch.namespace, mismatch.canonicalName)
+	}
+	return "The configured source package could not be inspected to establish its package-defined name. No package mutation was performed."
+}
+
 // deployAsNew deploys a package only when its name and namespace are not already present.
 func (r *PackageResource) deployAsNew(ctx context.Context, plan PackageResourceModel) (PackageResourceModel, error) {
 	// Load the package to establish identity before checking for an existing deployment.
@@ -1415,7 +1539,7 @@ func (r *PackageResource) deployAsNew(ctx context.Context, plan PackageResourceM
 	if err != nil {
 		return plan, err
 	}
-	plan.Name = types.StringValue(pkgLayout.AsV1alpha1().Metadata.Name)
+	plan.Name = types.StringValue(pkgLayout.Definition().Metadata.Name)
 	ctx = logging.WithPackageContext(ctx, "", plan.Name.ValueString(), plan.Namespace.ValueString())
 	defer func() {
 		if cleanupErr := pkgLayout.Cleanup(); cleanupErr != nil {
@@ -1442,10 +1566,33 @@ func (r *PackageResource) deployAsNew(ctx context.Context, plan PackageResourceM
 	if found {
 		return plan, fmt.Errorf("%w: package with namespace '%s' and name '%s'", errDuplicatePackage, plan.Namespace.ValueString(), packageName)
 	}
-	return r.upsertVerifiedLoadedPackage(ctx, plan, pkgLayout)
+	return r.upsertVerifiedPackage(ctx, plan, pkgLayout)
 }
 
-func (r *PackageResource) deployAsNewOrUpdate(ctx context.Context, plan PackageResourceModel, oldPlan PackageResourceModel) (PackageResourceModel, error) {
+func (r *PackageResource) deployAsNewOrUpdate(ctx context.Context, plan PackageResourceModel, oldPlan PackageResourceModel, identity deployedPackageIdentity) (PackageResourceModel, error) {
+	identityErr := &remoteIdentityError{reason: "verified deployed package identity is missing or inconsistent at the update mutation boundary"}
+
+	// The recorded ID must describe the verified name and namespace.
+	namespace, name, err := parsePackageID(identity.ID)
+	if err != nil || identity.Name != name || identity.Namespace != namespace {
+		return plan, identityErr
+	}
+
+	// The deployed package must match that same identity.
+	if identity.Package.Name != identity.Name || identity.Package.NamespaceOverride != identity.Namespace {
+		return plan, identityErr
+	}
+
+	// Its versioned definition must be readable and agree on the package name.
+	definition, err := identity.Package.Definition()
+	if err != nil || definition.Metadata.Name != identity.Name {
+		return plan, identityErr
+	}
+	if plan.OptionalComponents.IsUnknown() {
+		return plan, fmt.Errorf("optional_components must be known before apply")
+	}
+	ctx = r.withOCISchemeNegotiator(ctx)
+	// Use one verified source layout for both removal preflight and deployment.
 	pkgLayout, err := r.loadPackageLayoutFromSource(ctx, plan)
 	if err != nil {
 		return plan, err
@@ -1455,24 +1602,22 @@ func (r *PackageResource) deployAsNewOrUpdate(ctx context.Context, plan PackageR
 			tflog.Warn(ctx, "failed to cleanup package layout", map[string]any{"error": cleanupErr.Error()})
 		}
 	}()
-	loadedPackage := pkgLayout.AsV1alpha1()
-	if !oldPlan.Name.IsNull() && !oldPlan.Name.IsUnknown() && oldPlan.Name.ValueString() != loadedPackage.Metadata.Name {
-		return plan, fmt.Errorf(
-			"package source identity changed from name %q to %q; replace the Terraform resource to deploy the new package",
-			oldPlan.Name.ValueString(),
-			loadedPackage.Metadata.Name,
-		)
+	sourceDefinition := pkgLayout.Definition()
+	canonicalName := sourceDefinition.Metadata.Name
+	if err := verifyCanonicalName(canonicalName, identity); err != nil {
+		return plan, err
 	}
-	if !oldPlan.Kind.IsNull() && !oldPlan.Kind.IsUnknown() && oldPlan.Kind.ValueString() != string(loadedPackage.Kind) {
+	if !oldPlan.Kind.IsNull() && !oldPlan.Kind.IsUnknown() && oldPlan.Kind.ValueString() != string(sourceDefinition.Kind) {
 		return plan, fmt.Errorf(
 			"package source kind changed from %q to %q; replace the Terraform resource to deploy the new package",
 			oldPlan.Kind.ValueString(),
-			loadedPackage.Kind,
+			sourceDefinition.Kind,
 		)
 	}
-	plan.Name = types.StringValue(loadedPackage.Metadata.Name)
-	ctx = logging.WithPackageContext(ctx, "", plan.Name.ValueString(), plan.Namespace.ValueString())
 	if err := r.verifyPackageSignature(ctx, plan, pkgLayout); err != nil {
+		return plan, err
+	}
+	if err := validatePackageVariables(plan, sourceDefinition); err != nil {
 		return plan, err
 	}
 
@@ -1489,149 +1634,63 @@ func (r *PackageResource) deployAsNewOrUpdate(ctx context.Context, plan PackageR
 			componentsToRemove = append(componentsToRemove, name)
 		}
 	}
-	loadedDigest := pkgLayout.Digest()
-	digestChanged := loadedDigest != "" &&
-		(oldPlan.SourceDigest.IsNull() || oldPlan.SourceDigest.IsUnknown() || oldPlan.SourceDigest.ValueString() != loadedDigest)
-	if loadedDigest == "" {
-		digestChanged = !plan.SourceDigest.IsNull() && !plan.SourceDigest.IsUnknown() &&
-			!plan.SourceDigest.Equal(oldPlan.SourceDigest)
+	previousDigest := oldPlan.SourceDigest.ValueString()
+	if previousDigest == "" {
+		previousDigest = identity.Package.Digest
 	}
-	if digestChanged {
-		if err := r.removeComponentsMissingFromNewPackage(ctx, plan, oldPlan, pkgLayout, componentsToRemove); err != nil {
+	if digest := pkgLayout.Digest(); digest != "" && previousDigest != "" && digest != previousDigest {
+		if err := r.removeComponentsMissingFromNewPackage(ctx, plan, oldPlan, pkgLayout, identity, definition); err != nil {
 			return plan, err
 		}
 	} else if len(componentsToRemove) > 0 {
-		if err := r.removeComponents(ctx, plan, componentsToRemove); err != nil {
+		if err := r.removeComponents(ctx, plan, componentsToRemove, identity, sourceDefinition); err != nil {
 			return plan, err
 		}
 	}
-
-	return r.upsertVerifiedLoadedPackage(ctx, plan, pkgLayout)
+	plan.Name = types.StringValue(canonicalName)
+	ctx = logging.WithPackageContext(ctx, "", canonicalName, plan.Namespace.ValueString())
+	return r.upsertVerifiedPackage(ctx, plan, pkgLayout)
 }
 
-// removeComponentsMissingFromNewPackage removes components recorded in the prior
-// deployment that are not selected by the newly resolved package. The prior
-// deployed definition is required because a component removed from new package
-// content is no longer available in the new source to drive its removal actions.
+// Use the verified prior definition for removal actions because the new source
+// may no longer define components that are still deployed.
 func (r *PackageResource) removeComponentsMissingFromNewPackage(
 	ctx context.Context,
-	plan PackageResourceModel,
-	oldPlan PackageResourceModel,
+	plan, oldPlan PackageResourceModel,
 	pkgLayout *layout.PackageLayout,
-	configuredRemovals []string,
+	identity deployedPackageIdentity,
+	priorDefinition zarfAPI.Package,
 ) error {
 	optionalComponents, err := getOptionalComponentsForDeploy(ctx, plan, pkgLayout)
 	if err != nil {
 		return err
 	}
-	desiredDefinition, err := zarfFilters.Apply(pkgLayout.PackageDefinition, r.packageFilter.ForDeploy(optionalComponents))
+	desiredDefinition, err := zarfFilters.Apply(pkgLayout.Definition(), r.packageFilter.ForDeploy(optionalComponents))
 	if err != nil {
 		return fmt.Errorf("could not determine components selected from the updated package: %w", err)
 	}
-	desiredComponents := make(map[string]struct{}, len(desiredDefinition.AsV1alpha1().Components))
-	for _, component := range desiredDefinition.AsV1alpha1().Components {
+	desiredComponents := make(map[string]struct{}, len(desiredDefinition.Components))
+	for _, component := range desiredDefinition.Components {
 		desiredComponents[component.Name] = struct{}{}
 	}
-
-	clusterCtx, cancel := withClusterTimeout(ctx)
-	defer cancel()
-	zarfCluster, err := r.cluster.NewWithWait(clusterCtx)
-	if err != nil {
-		return fmt.Errorf("could not connect to cluster while reconciling updated package components: %w", err)
-	}
-	var deployedPackageOptions []zarfState.DeployedPackageOptions
-	if namespace := oldPlan.Namespace.ValueString(); namespace != "" {
-		deployedPackageOptions = append(deployedPackageOptions, zarfState.WithPackageNamespaceOverride(namespace))
-	}
-	deployedPackage, err := zarfCluster.GetDeployedPackage(clusterCtx, oldPlan.Name.ValueString(), deployedPackageOptions...)
-	if err != nil {
-		return fmt.Errorf("could not load the prior deployed package while reconciling components: %w", err)
-	}
-	if deployedPackage == nil {
-		return fmt.Errorf("could not find the prior deployed package %q while reconciling components", oldPlan.Name.ValueString())
-	}
-
-	componentsToRemove := make([]string, 0, len(configuredRemovals)+len(deployedPackage.DeployedComponents))
-	seen := make(map[string]struct{}, len(configuredRemovals)+len(deployedPackage.DeployedComponents))
-	for _, name := range configuredRemovals {
-		if _, found := seen[name]; !found {
-			componentsToRemove = append(componentsToRemove, name)
-			seen[name] = struct{}{}
-		}
-	}
-	for _, component := range deployedPackage.DeployedComponents {
-		if _, desired := desiredComponents[component.Name]; desired {
-			continue
-		}
-		if _, found := seen[component.Name]; !found {
+	var componentsToRemove []string
+	for _, component := range identity.Package.DeployedComponents {
+		if _, desired := desiredComponents[component.Name]; !desired {
 			componentsToRemove = append(componentsToRemove, component.Name)
-			seen[component.Name] = struct{}{}
 		}
 	}
-	if len(componentsToRemove) == 0 {
-		return nil
-	}
-
-	priorDefinition := zarfAPI.NewPackageDefinitionFromV1alpha1(deployedPackage.Data)
-	priorDefinition, err = zarfFilters.Apply(priorDefinition, r.packageFilter.ForRemove(componentsToRemove))
-	if err != nil {
-		return fmt.Errorf("could not select prior package components for removal: %w", err)
-	}
-	for _, component := range priorDefinition.AsV1alpha1().Components {
-		logging.ComponentSelected(ctx, component.Name)
-	}
-	zarfTimeout, err := zarfOperationTimeout(ctx)
-	if err != nil {
-		return fmt.Errorf("insufficient time remaining before component removal: %w", err)
-	}
-	removeOptions := zarfPackager.RemoveOptions{
-		Cluster:           zarfCluster,
-		Timeout:           zarfTimeout,
-		NamespaceOverride: oldPlan.Namespace.ValueString(),
-	}
-	if err := r.packager.Remove(ctx, priorDefinition, removeOptions); err != nil {
-		return fmt.Errorf("could not remove components missing from updated package content: %w", err)
-	}
-	return nil
+	return r.removeSelectedComponents(ctx, oldPlan, identity.Namespace, priorDefinition, componentsToRemove)
 }
 
-// upsert loads and cleans up the package layout before deploying it.
-func (r *PackageResource) upsert(ctx context.Context, plan PackageResourceModel) (PackageResourceModel, error) {
+// upsertVerifiedPackage deploys a layout already verified by the caller.
+func (r *PackageResource) upsertVerifiedPackage(ctx context.Context, plan PackageResourceModel, pkgLayout *layout.PackageLayout) (PackageResourceModel, error) {
 	ctx = r.withOCISchemeNegotiator(ctx)
+	if err := validatePackageVariables(plan, pkgLayout.Definition()); err != nil {
+		return plan, err
+	}
 	if plan.OptionalComponents.IsUnknown() {
 		return plan, fmt.Errorf("optional_components must be known before apply")
 	}
-	pkgLayout, err := r.loadPackageLayoutFromSource(ctx, plan)
-	if err != nil {
-		return plan, err
-	}
-	plan.Name = types.StringValue(pkgLayout.AsV1alpha1().Metadata.Name)
-	ctx = logging.WithPackageContext(ctx, "", plan.Name.ValueString(), plan.Namespace.ValueString())
-	defer func() {
-		if cleanupErr := pkgLayout.Cleanup(); cleanupErr != nil {
-			tflog.Warn(ctx, "failed to cleanup package layout", map[string]any{"error": cleanupErr.Error()})
-		}
-	}()
-	return r.upsertLoadedPackage(ctx, plan, pkgLayout)
-}
-
-// upsertLoadedPackage deploys an already-loaded package layout. The caller owns
-// loading and cleanup of the package layout.
-func (r *PackageResource) upsertLoadedPackage(ctx context.Context, plan PackageResourceModel, pkgLayout *layout.PackageLayout) (PackageResourceModel, error) {
-	if err := r.verifyPackageSignature(ctx, plan, pkgLayout); err != nil {
-		return plan, err
-	}
-	return r.upsertVerifiedLoadedPackage(ctx, plan, pkgLayout)
-}
-
-// upsertVerifiedLoadedPackage deploys an already-loaded package layout whose
-// signature has been verified by the caller.
-func (r *PackageResource) upsertVerifiedLoadedPackage(ctx context.Context, plan PackageResourceModel, pkgLayout *layout.PackageLayout) (PackageResourceModel, error) {
-	ctx = r.withOCISchemeNegotiator(ctx)
-	if plan.OptionalComponents.IsUnknown() {
-		return plan, fmt.Errorf("optional_components must be known before apply")
-	}
-
 	optionalComponents, err := getOptionalComponentsForDeploy(ctx, plan, pkgLayout)
 	if err != nil {
 		return plan, err
@@ -1649,40 +1708,32 @@ func (r *PackageResource) upsertVerifiedLoadedPackage(ctx context.Context, plan 
 	if err != nil {
 		return plan, err
 	}
-	values, err := dynamicToValues("values", plan.Values)
-	if err != nil {
-		return plan, fmt.Errorf("invalid package values for apply: %w", err)
-	}
-	sensitiveValues, err := dynamicToValues("sensitive_values", plan.SensitiveValues)
-	if err != nil {
-		return plan, fmt.Errorf("invalid sensitive package values for apply: %w", err)
-	}
-	deployValues, err := mergePackageValues(values, sensitiveValues)
+	deployValues, err := packageValuesFromModel(plan, "apply")
 	if err != nil {
 		return plan, err
 	}
 
 	// TODO(erickson): Add support for Retries, OCIConcurrency?
 	deployOpts := zarfPackager.DeployOptions{
-		AdoptExistingResources: false,
-		SetVariables:           buildSetVariableMap(plan),
-		Values:                 deployValues,
-		ValuesOverridesMap:     valuesOverridesMap,
-		RemoteOptions:          r.getZarfRegistryRemoteOptions(),
-		NamespaceOverride:      plan.Namespace.ValueString(),
+		SetVariables:       buildSetVariableMap(plan),
+		Values:             deployValues,
+		ValuesOverridesMap: valuesOverridesMap,
+		RemoteOptions:      r.getZarfRegistryRemoteOptions(),
+		NamespaceOverride:  plan.Namespace.ValueString(),
 		GitServer: zarfState.GitServerInfo{
 			PushUsername: zarfState.ZarfGitPushUser,
 		},
 		RegistryInfo: zarfState.RegistryInfo{
 			PushUsername: zarfState.ZarfRegistryPushUser,
 		},
-		IsInteractive:  false,
-		ForceConflicts: r.providerConfig.ForceHelmSSAConflicts,
+		AgentMutationPolicy: zarfState.MutationPolicyAll,
+		IsInteractive:       false,
+		ForceConflicts:      r.providerConfig.ForceHelmSSAConflicts,
 	}
 
-	originalPkgComponents := pkgLayout.AsV1alpha1().Components
+	originalPkgComponents := pkgLayout.Definition().Components
 	filter := r.packageFilter.ForDeploy(optionalComponents)
-	pkgLayout.PackageDefinition, err = zarfFilters.Apply(pkgLayout.PackageDefinition, filter)
+	err = pkgLayout.Filter(filter)
 	if err != nil {
 		return plan, err
 	}
@@ -1694,7 +1745,7 @@ func (r *PackageResource) upsertVerifiedLoadedPackage(ctx context.Context, plan 
 	deployOpts.Timeout = zarfTimeout
 
 	logging.PackageStarted(ctx, getArchitecture(plan, *r.providerConfig), optionalComponentsForLogging(ctx, plan))
-	for _, component := range pkgLayout.AsV1alpha1().Components {
+	for _, component := range pkgLayout.Definition().Components {
 		logging.ComponentSelected(ctx, component.Name)
 	}
 	deployResult, err := r.packager.Deploy(ctx, pkgLayout, deployOpts)
@@ -1791,15 +1842,20 @@ func completeRecoveredState(data *PackageResourceModel) {
 }
 
 func (r *PackageResource) refreshStateFromCluster(ctx context.Context, data PackageResourceModel) (PackageResourceModel, bool, error) {
-	deployedPackage, found, err := r.getDeployedPackage(ctx, data.Name.ValueString(), data.Namespace.ValueString())
+	id := data.ID.ValueString()
+	if data.ID.IsNull() || data.ID.IsUnknown() {
+		id = computePackageID(data.Namespace.ValueString(), data.Name.ValueString())
+	}
+	identity, err := r.lookupVerifiedDeployedPackage(ctx, id)
+	var absentErr *packageAbsentError
+	if errors.As(err, &absentErr) {
+		return data, false, nil
+	}
 	if err != nil {
 		return data, false, err
 	}
-	if !found {
-		return data, false, nil
-	}
 
-	if diags := populateStateFromDeployedPackage(&data, deployedPackage); diags.HasError() {
+	if diags := populateStateFromDeployedPackage(&data, identity.Package); diags.HasError() {
 		return data, true, fmt.Errorf("failed to populate deployed package state: %v", diags)
 	}
 	return data, true, nil
@@ -1869,15 +1925,15 @@ func convertPathValuesToOverridesMap(ctx context.Context, pathValues types.Set, 
 }
 
 // TODO: remove when component block is removed
-func flattenComponentOverrides(ctx context.Context, components []ComponentModel) (map[string]map[string]map[string]any, error) {
+func flattenComponentOverrides(ctx context.Context, components []ComponentModel) (zarfPackager.ValuesOverrides, error) {
 	seen := make(map[string]map[string]map[string]bool)
-	result := make(map[string]map[string]map[string]any)
+	result := make(zarfPackager.ValuesOverrides)
 
 	for _, component := range components {
 		componentName := component.Name.ValueString()
 
 		if _, exists := seen[componentName]; exists {
-			return map[string]map[string]map[string]any{}, fmt.Errorf("component '%s' is defined multiple times", componentName)
+			return zarfPackager.ValuesOverrides{}, fmt.Errorf("component '%s' is defined multiple times", componentName)
 		}
 		seen[componentName] = make(map[string]map[string]bool)
 
@@ -1890,7 +1946,7 @@ func flattenComponentOverrides(ctx context.Context, components []ComponentModel)
 		var overrides []ComponentChartValuesModel
 		diags := component.Overrides.ElementsAs(ctx, &overrides, false)
 		if diags.HasError() {
-			return map[string]map[string]map[string]any{}, fmt.Errorf("failed to extract overrides for component '%s': %v", componentName, diags)
+			return zarfPackager.ValuesOverrides{}, fmt.Errorf("failed to extract overrides for component '%s': %v", componentName, diags)
 		}
 
 		// Process each chart values block within the overrides
@@ -1898,7 +1954,7 @@ func flattenComponentOverrides(ctx context.Context, components []ComponentModel)
 			chartName := chart.ChartName.ValueString()
 
 			if _, exists := seen[componentName][chartName]; exists {
-				return map[string]map[string]map[string]any{}, fmt.Errorf("chart '%s' is defined multiple times in component '%s'", chartName, componentName)
+				return zarfPackager.ValuesOverrides{}, fmt.Errorf("chart '%s' is defined multiple times in component '%s'", chartName, componentName)
 			}
 			seen[componentName][chartName] = make(map[string]bool)
 
@@ -1912,21 +1968,21 @@ func flattenComponentOverrides(ctx context.Context, components []ComponentModel)
 
 			// Initialize component and chart maps if they don't exist
 			if _, exists := result[componentName]; !exists {
-				result[componentName] = make(map[string]map[string]any)
+				result[componentName] = make(map[string]zarfValue.Values)
 			}
 			if _, exists := result[componentName][chartName]; !exists {
-				result[componentName][chartName] = make(map[string]any)
+				result[componentName][chartName] = make(zarfValue.Values)
 			}
 			chartMap := result[componentName][chartName]
 
 			// Process chart values (regular key-value pairs)
 			if err := convertPathValuesToOverridesMap(ctx, chart.Values, chartMap, seen[componentName][chartName], componentName, chartName, "values"); err != nil {
-				return map[string]map[string]map[string]any{}, err
+				return zarfPackager.ValuesOverrides{}, err
 			}
 
 			// Process sensitive chart values (sensitive key-value pairs)
 			if err := convertPathValuesToOverridesMap(ctx, chart.SensitiveValues, chartMap, seen[componentName][chartName], componentName, chartName, "sensitive values"); err != nil {
-				return map[string]map[string]map[string]any{}, err
+				return zarfPackager.ValuesOverrides{}, err
 			}
 		}
 	}
@@ -2060,6 +2116,18 @@ func mergePackageValues(values zarfValue.Values, sensitiveValues zarfValue.Value
 	}
 
 	return deepMergePackageValues(values, sensitiveValues), nil
+}
+
+func packageValuesFromModel(model PackageResourceModel, operation string) (zarfValue.Values, error) {
+	values, err := dynamicToValues("values", model.Values)
+	if err != nil {
+		return nil, fmt.Errorf("invalid package values for %s: %w", operation, err)
+	}
+	sensitiveValues, err := dynamicToValues("sensitive_values", model.SensitiveValues)
+	if err != nil {
+		return nil, fmt.Errorf("invalid sensitive package values for %s: %w", operation, err)
+	}
+	return mergePackageValues(values, sensitiveValues)
 }
 
 // validateConfiguredPackageValueConflicts checks local conflicts between
@@ -2263,13 +2331,13 @@ func getOptionalComponentsForDeploy(ctx context.Context, model PackageResourceMo
 	// Alpha: if optional_components is set, use it directly; otherwise fall back to component blocks.
 	// TODO: remove branch when component block is removed; always use optional_components.
 	if !model.OptionalComponents.IsNull() {
-		return getOptionalComponentsFromAttribute(ctx, model.OptionalComponents, pkgLayout.AsV1alpha1().Components)
+		return getOptionalComponentsFromAttribute(ctx, model.OptionalComponents, pkgLayout.Definition().Components)
 	}
 
-	return getComponentBlockOptionalComponentsForDeploy(ctx, model.Components, pkgLayout.AsV1alpha1().Components)
+	return getComponentBlockOptionalComponentsForDeploy(ctx, model.Components, pkgLayout.Definition().Components)
 }
 
-func getOptionalComponentsFromAttribute(ctx context.Context, optionalComponentsSet types.Set, pkgComponents []v1alpha1.ZarfComponent) ([]string, error) {
+func getOptionalComponentsFromAttribute(ctx context.Context, optionalComponentsSet types.Set, pkgComponents []zarfAPI.Component) ([]string, error) {
 	if optionalComponentsSet.IsUnknown() {
 		return nil, fmt.Errorf("optional_components must be known")
 	}
@@ -2290,7 +2358,7 @@ func getOptionalComponentsFromAttribute(ctx context.Context, optionalComponentsS
 // selected through legacy component blocks. Required component names are ignored
 // because Zarf deploy includes required components automatically.
 // TODO: remove when component block is removed
-func getComponentBlockOptionalComponentsForDeploy(ctx context.Context, componentsSet types.Set, pkgComponents []v1alpha1.ZarfComponent) ([]string, error) {
+func getComponentBlockOptionalComponentsForDeploy(ctx context.Context, componentsSet types.Set, pkgComponents []zarfAPI.Component) ([]string, error) {
 	if componentsSet.IsUnknown() {
 		return nil, fmt.Errorf("component blocks must be known")
 	}
@@ -2310,7 +2378,7 @@ func getComponentBlockOptionalComponentsForDeploy(ctx context.Context, component
 			componentErrors = append(componentErrors, fmt.Errorf("unknown package component %s", component.Name.ValueString()))
 			continue
 		}
-		if pkgComponent.Required == nil || !*pkgComponent.Required {
+		if pkgComponent.Optional {
 			optionalComponents = append(optionalComponents, component.Name.ValueString())
 		}
 	}
@@ -2589,13 +2657,13 @@ func getPackageOverrideName(pkg PackageResourceModel) string {
 	return tarballName
 }
 
-func findPackageComponent(components []v1alpha1.ZarfComponent, name string) (v1alpha1.ZarfComponent, bool) {
+func findPackageComponent(components []zarfAPI.Component, name string) (zarfAPI.Component, bool) {
 	for _, c := range components {
 		if c.Name == name {
 			return c, true
 		}
 	}
-	return v1alpha1.ZarfComponent{}, false // Not found
+	return zarfAPI.Component{}, false // Not found
 }
 
 func computePackageID(namespace string, pkgName string) string {
@@ -2674,7 +2742,13 @@ func validateUniqueVarNames(model PackageResourceModel, resp *resource.ValidateC
 
 // validateSignatureVerificationAttributes validates the signature_verification block.
 func validateSignatureVerificationAttributes(ctx context.Context, model PackageResourceModel, resp *resource.ValidateConfigResponse) {
-	if model.SignatureVerification.IsNull() || model.SignatureVerification.IsUnknown() {
+	if model.SignatureVerification.IsUnknown() {
+		return
+	}
+
+	if model.SignatureVerification.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("signature_verification"), "Missing signature verification material",
+			"`verify = true` requires `public_key` or `keyless`. Set `verify = false` to skip signature verification.")
 		return
 	}
 
@@ -2682,6 +2756,13 @@ func validateSignatureVerificationAttributes(ctx context.Context, model PackageR
 	resp.Diagnostics.Append(model.SignatureVerification.As(ctx, &sig, basetypes.ObjectAsOptions{})...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+
+	verificationRequired := !sig.Verify.IsUnknown() && (sig.Verify.IsNull() || sig.Verify.ValueBool())
+	missingPublicKey := !sig.PublicKey.IsUnknown() && sig.PublicKey.ValueString() == ""
+	if verificationRequired && missingPublicKey && sig.Keyless.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("signature_verification"), "Missing signature verification material",
+			"`verify = true` requires `public_key` or `keyless`. Set `verify = false` to skip signature verification.")
 	}
 
 	if sig.Keyless.IsNull() || sig.Keyless.IsUnknown() {
@@ -2894,9 +2975,9 @@ func newPackageMetadata(name, description, version, status string, generation in
 
 func populatePackageMetadataFromLayout(data *PackageResourceModel, pkgLayout *layout.PackageLayout) error {
 	metadata, err := newPackageMetadata(
-		pkgLayout.AsV1alpha1().Metadata.Name,
-		pkgLayout.AsV1alpha1().Metadata.Description,
-		pkgLayout.AsV1alpha1().Metadata.Version,
+		pkgLayout.Definition().Metadata.Name,
+		pkgLayout.Definition().Metadata.Description,
+		pkgLayout.Definition().Metadata.Version,
 		string(zarfState.ComponentStatusSucceeded),
 		0,
 		pkgLayout.Digest(),
@@ -2909,7 +2990,7 @@ func populatePackageMetadataFromLayout(data *PackageResourceModel, pkgLayout *la
 }
 
 func (r *PackageResource) populatePackageModelFromLayout(data *PackageResourceModel, pkgLayout *layout.PackageLayout) {
-	pkg := pkgLayout.AsV1alpha1()
+	pkg := pkgLayout.Definition()
 	data.ID = types.StringValue(computePackageID(data.Namespace.ValueString(), pkg.Metadata.Name))
 	data.Name = types.StringValue(pkg.Metadata.Name)
 	data.Version = types.StringValue(pkg.Metadata.Version)
@@ -2920,13 +3001,26 @@ func (r *PackageResource) populatePackageModelFromLayout(data *PackageResourceMo
 	}
 }
 
+// TODO: Separate deployment information from package metadata and expose native
+// operation/outcome fields. Preserve existing status semantics until that migration.
 func deployedPackageStatus(pkg zarfState.DeployedPackage) string {
+	// Package failures include hooks and persistence failures that component
+	// statuses alone cannot represent. Only the latest operation is relevant.
+	if event, ok := pkg.LatestEvent(); ok {
+		if status := lifecycleEventStatus(event.Type, event.Outcome); status != string(zarfState.ComponentStatusSucceeded) {
+			return status
+		}
+	}
 	hasRecordedState := false
 	hasDeployingState := false
 	hasUnknownState := false
 	for _, component := range pkg.DeployedComponents {
 		hasRecordedState = true
-		switch component.Status {
+		status := string(component.Status)
+		if component.LastEvent != (zarfState.ComponentEvent{}) {
+			status = lifecycleEventStatus(component.LastEvent.Type, component.LastEvent.Outcome)
+		}
+		switch zarfState.ComponentStatus(status) {
 		case zarfState.ComponentStatusFailed:
 			return string(zarfState.ComponentStatusFailed)
 		case zarfState.ComponentStatusDeploying:
@@ -2959,11 +3053,37 @@ func deployedPackageStatus(pkg zarfState.DeployedPackage) string {
 	return "Unknown"
 }
 
+// lifecycleEventStatus maps v1 events to the existing provider status vocabulary.
+// Removal in progress remains Unknown rather than introducing a new public status.
+func lifecycleEventStatus(operation zarfState.EventType, outcome zarfState.EventOutcome) string {
+	if operation != zarfState.EventTypeDeploy && operation != zarfState.EventTypeRemove {
+		return "Unknown"
+	}
+	switch outcome {
+	case zarfState.EventOutcomeFailed, zarfState.EventOutcomeCancelled:
+		return string(zarfState.ComponentStatusFailed)
+	case zarfState.EventOutcomeInProgress:
+		if operation == zarfState.EventTypeDeploy {
+			return string(zarfState.ComponentStatusDeploying)
+		}
+	case zarfState.EventOutcomeSucceeded:
+		return string(zarfState.ComponentStatusSucceeded)
+	}
+	return "Unknown"
+}
+
 func populateStateFromDeployedPackage(data *PackageResourceModel, pkg zarfState.DeployedPackage) diag.Diagnostics {
+	var diags diag.Diagnostics
+	definition, err := pkg.Definition()
+	if err != nil {
+		diags.AddError("Error getting package definition", err.Error())
+		return diags
+	}
+
 	data.Name = types.StringValue(pkg.Name)
-	data.Version = types.StringValue(pkg.Data.Metadata.Version)
-	data.Kind = types.StringValue(string(pkg.Data.Kind))
-	data.Architecture = types.StringValue(pkg.Data.Metadata.Architecture)
+	data.Version = types.StringValue(definition.Metadata.Version)
+	data.Kind = types.StringValue(string(definition.Kind))
+	data.Architecture = types.StringValue(definition.Metadata.Architecture)
 	if pkg.NamespaceOverride != "" {
 		data.Namespace = types.StringValue(pkg.NamespaceOverride)
 	}
@@ -2973,11 +3093,10 @@ func populateStateFromDeployedPackage(data *PackageResourceModel, pkg zarfState.
 		data.SourceDigest = types.StringValue(pkg.Digest)
 	}
 
-	var diags diag.Diagnostics
 	metadata, err := newPackageMetadata(
 		pkg.Name,
-		pkg.Data.Metadata.Description,
-		pkg.Data.Metadata.Version,
+		definition.Metadata.Description,
+		definition.Metadata.Version,
 		deployedPackageStatus(pkg),
 		int64(pkg.Generation),
 		pkg.Digest,
@@ -3093,11 +3212,11 @@ func buildConnectStringsSet(connectStrings map[string]string) (types.Set, error)
 
 // deployedOptionalComponents returns deployed component names that are not required
 // in the package definition. Used for bi-directional drift detection in Read.
-func deployedOptionalComponents(deployedComponents []zarfState.DeployedComponent, pkgComponents []v1alpha1.ZarfComponent) []string {
+func deployedOptionalComponents(deployedComponents []zarfState.DeployedComponent, pkgComponents []zarfAPI.Component) []string {
 	optional := make([]string, 0)
 	for _, dc := range deployedComponents {
 		pkgComponent, found := findPackageComponent(pkgComponents, dc.Name)
-		if found && (pkgComponent.Required == nil || !*pkgComponent.Required) {
+		if found && (pkgComponent.Optional) {
 			optional = append(optional, dc.Name)
 		}
 	}
@@ -3110,7 +3229,16 @@ func refreshOptionalComponentsFromDeployedPackage(deployedPackage zarfState.Depl
 	if current.IsNull() {
 		return current, nil
 	}
-	optionals := deployedOptionalComponents(deployedPackage.DeployedComponents, deployedPackage.Data.Components)
+	definition, err := deployedPackage.Definition()
+	if err != nil {
+		var diags diag.Diagnostics
+		diags.AddError(
+			"Unable to read deployed package definition",
+			fmt.Sprintf("Could not decode the deployed package definition: %s", err),
+		)
+		return current, diags
+	}
+	optionals := deployedOptionalComponents(deployedPackage.DeployedComponents, definition.Components)
 	optionalVals := make([]attr.Value, len(optionals))
 	for i, name := range optionals {
 		optionalVals[i] = types.StringValue(name)
@@ -3175,12 +3303,39 @@ func (r *PackageResource) loadPackageLayoutForInspection(ctx context.Context, mo
 		Filter:               zarfFilters.Empty(),
 		Architecture:         getArchitecture(model, *r.providerConfig),
 		VerificationStrategy: layout.VerifyNever,
-		LayerTypes:           []zarfZoci.LayerType{zarfZoci.MetadataLayers},
+		LayerSelection:       &zarfZoci.LayerSelection{},
 		RemoteOptions:        remoteOptions,
 		CachePath:            r.providerConfig.ZarfCachePath,
 	}
 
 	return r.packager.LoadPackage(ctx, packageSource, loadOpt)
+}
+
+func variableSetConfigured(value types.Set) bool {
+	return value.IsUnknown() || (!value.IsNull() && len(value.Elements()) > 0)
+}
+
+func hasConfiguredVariables(model PackageResourceModel) bool {
+	return variableSetConfigured(model.Vars) || variableSetConfigured(model.SensitiveVars)
+}
+
+func validatePackageVariables(model PackageResourceModel, pkg zarfAPI.Package) error {
+	if pkg.GetAPIVersion() != v1beta1.APIVersion || !hasConfiguredVariables(model) {
+		return nil
+	}
+
+	configured := make([]string, 0, 2)
+	if variableSetConfigured(model.Vars) {
+		configured = append(configured, "vars")
+	}
+	if variableSetConfigured(model.SensitiveVars) {
+		configured = append(configured, "sensitive_vars")
+	}
+	return fmt.Errorf(
+		"Zarf %s packages do not support %s. These inputs would not be applied. Remove them and configure values or sensitive_values using the package's documented values interface",
+		strings.TrimPrefix(v1beta1.APIVersion, "zarf.dev/"),
+		strings.Join(configured, " and "),
+	)
 }
 
 // packagePlanCheckResult holds per-check errors from runPackagePlanChecks so each can be
@@ -3190,13 +3345,15 @@ type packagePlanCheckResult struct {
 	SigErr           error
 	OptComponentsErr error
 	ValuesErr        error
+	VariablesErr     error
+	CanonicalNameErr error
 }
 
 // runPackagePlanChecks loads the package once and runs package-dependent plan
 // checks. Known values in schema-backed packages are validated against merged
 // package defaults.
 // Skipped when source is unknown, packager/providerConfig are nil, or no checks are needed.
-func (r *PackageResource) runPackagePlanChecks(ctx context.Context, plan PackageResourceModel) packagePlanCheckResult {
+func (r *PackageResource) runPackagePlanChecks(ctx context.Context, plan PackageResourceModel, priorIdentities ...*deployedPackageIdentity) packagePlanCheckResult {
 	if plan.Source.IsUnknown() || plan.Source.IsNull() {
 		return packagePlanCheckResult{}
 	}
@@ -3204,7 +3361,9 @@ func (r *PackageResource) runPackagePlanChecks(ctx context.Context, plan Package
 		return packagePlanCheckResult{}
 	}
 
-	needsSigVerification := getEffectiveSignatureVerification(ctx, plan)
+	signatureConfig, signatureConfigErr := plan.SignatureVerification.ToTerraformValue(ctx)
+	needsSigVerification := getEffectiveSignatureVerification(ctx, plan) &&
+		signatureConfigErr == nil && signatureConfig.IsFullyKnown()
 	var requestedOptionals []string
 	// Unknown values are explicitly configured but cannot be validated until apply,
 	// when upsert receives their resolved component names.
@@ -3214,8 +3373,13 @@ func (r *PackageResource) runPackagePlanChecks(ctx context.Context, plan Package
 		plan.OptionalComponents.ElementsAs(ctx, &requestedOptionals, false)
 	}
 	canValidateSchema := hasConfiguredPackageValues(plan)
+	canValidateVariables := hasConfiguredVariables(plan)
+	var priorIdentity *deployedPackageIdentity
+	if len(priorIdentities) > 0 {
+		priorIdentity = priorIdentities[0]
+	}
 
-	if !needsSigVerification && !canValidateOptionalComponents && !canValidateSchema {
+	if !needsSigVerification && !canValidateOptionalComponents && !canValidateSchema && !canValidateVariables && priorIdentity == nil {
 		return packagePlanCheckResult{}
 	}
 
@@ -3224,6 +3388,9 @@ func (r *PackageResource) runPackagePlanChecks(ctx context.Context, plan Package
 		defer pkgLayout.Cleanup()
 	}
 	if err != nil {
+		if priorIdentity != nil {
+			return packagePlanCheckResult{CanonicalNameErr: &canonicalSourceError{}}
+		}
 		return packagePlanCheckResult{LoadErr: err}
 	}
 
@@ -3234,7 +3401,7 @@ func (r *PackageResource) runPackagePlanChecks(ctx context.Context, plan Package
 	}
 
 	if canValidateOptionalComponents {
-		if err := validateOptionalComponentsAgainstPackage(requestedOptionals, pkgLayout.AsV1alpha1().Components); err != nil {
+		if err := validateOptionalComponentsAgainstPackage(requestedOptionals, pkgLayout.Definition().Components); err != nil {
 			return packagePlanCheckResult{OptComponentsErr: err}
 		}
 	}
@@ -3243,6 +3410,18 @@ func (r *PackageResource) runPackagePlanChecks(ctx context.Context, plan Package
 		if err := r.validatePlannedPackageValuesAgainstSchema(ctx, plan, pkgLayout); err != nil {
 			return packagePlanCheckResult{ValuesErr: err}
 		}
+	}
+	if canValidateVariables {
+		if err := validatePackageVariables(plan, pkgLayout.Definition()); err != nil {
+			return packagePlanCheckResult{VariablesErr: err}
+		}
+	}
+	if priorIdentity != nil && pkgLayout.Definition().Metadata.Name != priorIdentity.Name {
+		return packagePlanCheckResult{CanonicalNameErr: &canonicalNameMismatchError{
+			deployedName:  priorIdentity.Name,
+			canonicalName: pkgLayout.Definition().Metadata.Name,
+			namespace:     priorIdentity.Namespace,
+		}}
 	}
 
 	return packagePlanCheckResult{}
@@ -3255,10 +3434,10 @@ type optionalComponentsValidationError struct{ msg string }
 func (e *optionalComponentsValidationError) Error() string { return e.msg }
 
 // packageOptionalComponentNames returns names of non-required package components, sorted.
-func packageOptionalComponentNames(pkgComponents []v1alpha1.ZarfComponent) []string {
+func packageOptionalComponentNames(pkgComponents []zarfAPI.Component) []string {
 	names := make([]string, 0)
 	for _, c := range pkgComponents {
-		if !c.IsRequired() {
+		if c.Optional {
 			names = append(names, c.Name)
 		}
 	}
@@ -3268,7 +3447,7 @@ func packageOptionalComponentNames(pkgComponents []v1alpha1.ZarfComponent) []str
 
 // validateOptionalComponentsAgainstPackage checks that all requested names are valid optional
 // components in the package. Returns an error listing invalid names and available optional names.
-func validateOptionalComponentsAgainstPackage(requested []string, pkgComponents []v1alpha1.ZarfComponent) error {
+func validateOptionalComponentsAgainstPackage(requested []string, pkgComponents []zarfAPI.Component) error {
 	available := packageOptionalComponentNames(pkgComponents)
 	availableSet := make(map[string]struct{}, len(available))
 	for _, name := range available {

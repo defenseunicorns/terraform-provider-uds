@@ -6,7 +6,6 @@ package provider
 import (
 	"bytes"
 	"context"
-	"crypto/sha1"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,7 +36,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	zarfAPI "github.com/zarf-dev/zarf/src/api"
-	"github.com/zarf-dev/zarf/src/api/v1alpha1"
+	"github.com/zarf-dev/zarf/src/api/v1beta1"
 	zarfCluster "github.com/zarf-dev/zarf/src/pkg/cluster"
 	"github.com/zarf-dev/zarf/src/pkg/packager"
 	zarfPackager "github.com/zarf-dev/zarf/src/pkg/packager"
@@ -227,7 +226,7 @@ func TestPinOCISourceToDigest(t *testing.T) {
 }
 
 func TestVerifyLoadedSourceDigest(t *testing.T) {
-	pkgLayout := newValidLoadPackageResult().Layout
+	pkgLayout := newValidLoadPackageResult(t).Layout
 	pkgLayout.SetRegistryDigest("sha256:actual")
 	require.NoError(t, verifyLoadedSourceDigest(types.StringValue("sha256:actual"), pkgLayout))
 	err := verifyLoadedSourceDigest(types.StringValue("sha256:planned"), pkgLayout)
@@ -243,16 +242,34 @@ func newFakeCluster() *zarfCluster.Cluster {
 	return &zarfCluster.Cluster{Clientset: fake.NewSimpleClientset()}
 }
 
+// withPackageDefinition stores a version-neutral package definition in deployed state.
+func withPackageDefinition(pkg zarfState.DeployedPackage, definition zarfAPI.Package) zarfState.DeployedPackage {
+	if err := pkg.SetPackageDefinition(definition); err != nil {
+		panic(err)
+	}
+	return pkg
+}
+
+func withPackageMetadataName(pkg zarfState.DeployedPackage, name string) zarfState.DeployedPackage {
+	definition, err := pkg.Definition()
+	if err != nil {
+		panic(err)
+	}
+	definition.Metadata.Name = name
+	return withPackageDefinition(pkg, definition)
+}
+
 // newLifecycleDeployedPackage builds cluster state from pkgLayout with an amd64
 // architecture and the supplied deployed components.
-func newLifecycleDeployedPackage(pkgLayout *layout.PackageLayout, components ...zarfState.DeployedComponent) zarfState.DeployedPackage {
-	data := pkgLayout.AsV1alpha1()
+func newLifecycleDeployedPackage(t *testing.T, pkgLayout *layout.PackageLayout, components ...zarfState.DeployedComponent) zarfState.DeployedPackage {
+	data := pkgLayout.Definition()
 	data.Metadata.Architecture = "amd64"
-	return zarfState.DeployedPackage{
+	deployed := zarfState.DeployedPackage{
 		Name:               data.Metadata.Name,
-		Data:               data,
 		DeployedComponents: components,
 	}
+	require.NoError(t, deployed.SetPackageDefinition(data))
+	return deployed
 }
 
 // newPackageStateSecret serializes pkg into the Secret shape Zarf uses for
@@ -339,8 +356,8 @@ func (m *MockPackager) Deploy(ctx context.Context, pkgLayout *layout.PackageLayo
 	return args.Get(0).(packager.DeployResult), args.Error(1)
 }
 
-func (m *MockPackager) Remove(ctx context.Context, pkg zarfAPI.PackageDefinition, opts packager.RemoveOptions) error {
-	args := m.Called(ctx, legacyPackageDefinition(pkg), opts)
+func (m *MockPackager) Remove(ctx context.Context, pkg zarfAPI.Package, opts packager.RemoveOptions) error {
+	args := m.Called(ctx, pkg, opts)
 	return args.Error(0)
 }
 
@@ -354,27 +371,9 @@ func (m *MockPackager) PackageDigest(ctx context.Context, source string, opts pa
 	return args.String(0), args.Error(1)
 }
 
-func (m *MockPackager) GetPackageFromSourceOrCluster(ctx context.Context, cluster *zarfCluster.Cluster, src string, namespaceOverride string, opts zarfPackager.LoadOptions) (_ zarfAPI.PackageDefinition, err error) {
+func (m *MockPackager) GetPackageFromSourceOrCluster(ctx context.Context, cluster *zarfCluster.Cluster, src string, namespaceOverride string, opts zarfPackager.LoadOptions) (_ zarfAPI.Package, err error) {
 	args := m.Called(ctx, cluster, src, namespaceOverride, opts)
-	if pkg, ok := args.Get(0).(zarfAPI.PackageDefinition); ok {
-		return pkg, args.Error(1)
-	}
-	return zarfAPI.NewPackageDefinitionFromV1alpha1(args.Get(0).(v1alpha1.ZarfPackage)), args.Error(1)
-}
-
-// legacyPackageDefinition preserves the v1alpha1 representation used by the
-// existing mock fixtures. PackageDefinition conversion fills API defaults that
-// were previously absent from those fixtures.
-func legacyPackageDefinition(definition zarfAPI.PackageDefinition) v1alpha1.ZarfPackage {
-	pkg := definition.AsV1alpha1()
-	if pkg.APIVersion == v1alpha1.APIVersion {
-		pkg.APIVersion = ""
-	}
-	if pkg.Kind == v1alpha1.ZarfPackageConfig {
-		pkg.Kind = ""
-	}
-	pkg.Build.SetOriginalAPIVersion("")
-	return pkg
+	return args.Get(0).(zarfAPI.Package), args.Error(1)
 }
 
 type MockPackageComponentFilter struct {
@@ -637,7 +636,15 @@ func WithSensitiveValues(values types.Dynamic) PackageResourceModelDataOption {
 	}
 }
 
-// NewTestPackageResourceModel creates a PackageResourceModel with default values and applies data options
+func testDynamicStringValues(values map[string]string) types.Dynamic {
+	elements := make(map[string]attr.Value, len(values))
+	for name, value := range values {
+		elements[name] = types.StringValue(value)
+	}
+	return types.DynamicValue(types.MapValueMust(types.StringType, elements))
+}
+
+// NewTestPackageResourceModel uses unsigned fixtures, so verification is disabled unless explicitly configured.
 func NewTestPackageResourceModel(options ...PackageResourceModelDataOption) PackageResourceModel {
 	model := PackageResourceModel{
 		Source:                types.StringValue("oci://ghcr.io/defenseunicorns/packages/test:latest"),
@@ -654,6 +661,7 @@ func NewTestPackageResourceModel(options ...PackageResourceModelDataOption) Pack
 		SensitiveValues:       types.DynamicNull(),
 	}
 
+	WithSignatureVerificationEnabled(false)(&model)
 	for _, option := range options {
 		option(&model)
 	}
@@ -714,7 +722,7 @@ type SetVarEntry struct {
 func buildVCFromEntries(entries []SetVarEntry) *variables.VariableConfig {
 	vc := variables.New("", nil, nil)
 	for _, e := range entries {
-		vc.SetVariable(e.Name, e.Value, e.Sensitive, false, v1alpha1.RawVariableType)
+		vc.SetVariable(e.Name, e.Value, e.Sensitive, false, zarfAPI.RawVariableType)
 	}
 	return vc
 }
@@ -726,10 +734,10 @@ func buildVCFromEntries(entries []SetVarEntry) *variables.VariableConfig {
 func buildVCFromMaps(nonSensitive map[string]string, sensitive map[string]string) *variables.VariableConfig {
 	vc := variables.New("", nil, nil)
 	for k, v := range nonSensitive {
-		vc.SetVariable(k, v, false, false, v1alpha1.RawVariableType)
+		vc.SetVariable(k, v, false, false, zarfAPI.RawVariableType)
 	}
 	for k, v := range sensitive {
-		vc.SetVariable(k, v, true, false, v1alpha1.RawVariableType)
+		vc.SetVariable(k, v, true, false, zarfAPI.RawVariableType)
 	}
 	return vc
 }
@@ -747,7 +755,7 @@ type DeployedVar struct {
 func buildVCFromCondensedMap(in map[string]DeployedVar) *variables.VariableConfig {
 	vc := variables.New("", nil, nil)
 	for k, v := range in {
-		vc.SetVariable(k, v.Value, v.Sensitive, false, v1alpha1.RawVariableType)
+		vc.SetVariable(k, v.Value, v.Sensitive, false, zarfAPI.RawVariableType)
 	}
 	return vc
 }
@@ -793,78 +801,108 @@ func NewComponentModelsFromNames(componentNames []string) []ComponentModel {
 
 func newErrorLoadPackageResult(err error) MockLoadPackageResult {
 	return MockLoadPackageResult{
-		Layout: &layout.PackageLayout{
-			PackageDefinition: zarfAPI.NewPackageDefinitionFromV1alpha1(v1alpha1.ZarfPackage{}),
-		},
-		Error: err,
+		Layout: &layout.PackageLayout{},
+		Error:  err,
 	}
+}
+
+// newTestPackageLayout uses Zarf's loader now that layout fields are private.
+// Partial layouts avoid requiring component archives in metadata-only fixtures.
+func newTestPackageLayout(t *testing.T, pkg zarfAPI.Package) *layout.PackageLayout {
+	t.Helper()
+	dir := t.TempDir()
+	pkg.Build.AggregateChecksum = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, layout.Checksums), nil, 0o600))
+	require.NoError(t, layout.WritePackageDefinition(filepath.Join(dir, layout.ZarfYAML), pkg))
+	pkgLayout, err := layout.LoadFromDir(context.Background(), dir, layout.PackageLayoutOptions{
+		IsPartial:            true,
+		VerificationStrategy: layout.VerifyNever,
+	})
+	require.NoError(t, err)
+	return pkgLayout
+}
+
+func markTestPackageSigned(t *testing.T, pkgLayout *layout.PackageLayout) *layout.PackageLayout {
+	t.Helper()
+	pkg := pkgLayout.Definition()
+	pkg.Build.Signed = helpers.BoolPtr(true)
+	return newTestPackageLayout(t, pkg)
 }
 
 // Helper function to create fresh MockLoadPackageResult for each test
-func newValidLoadPackageResult() MockLoadPackageResult {
+func newValidLoadPackageResult(t *testing.T) MockLoadPackageResult {
 	return MockLoadPackageResult{
-		Layout: &layout.PackageLayout{
-			PackageDefinition: zarfAPI.NewPackageDefinitionFromV1alpha1(v1alpha1.ZarfPackage{
-				Metadata: v1alpha1.ZarfMetadata{
-					Name:        "test-package",
-					Description: "Test package",
-					Version:     "0.0.1",
-				},
-				Components: []v1alpha1.ZarfComponent{
-					{
-						Name:     "test-required-component-0",
-						Required: helpers.BoolPtr(true),
-						Default:  false,
-					},
-					{
-						Name:     "test-required-component-1",
-						Required: helpers.BoolPtr(true),
-						Default:  false,
-					},
-					{
-						Name:     "test-optional-default-component-0",
-						Required: nil, // Why zarf, why?
-						Default:  true,
-					},
-					{
-						Name:     "test-optional-default-component-1",
-						Required: helpers.BoolPtr(false),
-						Default:  true,
-					},
-					{
-						Name:     "test-optional-non-default-component-0",
-						Required: nil,
-						Default:  false,
-					},
-					{
-						Name:     "test-optional-non-default-component-1",
-						Required: helpers.BoolPtr(false),
-						Default:  false,
-					},
-				},
-			}),
-		},
-		Error: nil,
-	}
-}
-
-func TestPackageResource_Upsert_VariableModels(t *testing.T) {
-	packageLayout := layout.PackageLayout{
-		PackageDefinition: zarfAPI.NewPackageDefinitionFromV1alpha1(v1alpha1.ZarfPackage{
-			Metadata: v1alpha1.ZarfMetadata{
+		Layout: newTestPackageLayout(t, zarfAPI.Package{
+			Metadata: zarfAPI.PackageMetadata{
 				Name:        "test-package",
 				Description: "Test package",
 				Version:     "0.0.1",
 			},
-			Components: []v1alpha1.ZarfComponent{
+			Components: []zarfAPI.Component{
 				{
 					Name:     "test-required-component-0",
-					Required: helpers.BoolPtr(true),
+					Optional: false,
+					Default:  false,
+				},
+				{
+					Name:     "test-required-component-1",
+					Optional: false,
+					Default:  false,
+				},
+				{
+					Name:     "test-optional-default-component-0",
+					Optional: true,
+					Default:  true,
+				},
+				{
+					Name:     "test-optional-default-component-1",
+					Optional: true,
+					Default:  true,
+				},
+				{
+					Name:     "test-optional-non-default-component-0",
+					Optional: true,
+					Default:  false,
+				},
+				{
+					Name:     "test-optional-non-default-component-1",
+					Optional: true,
 					Default:  false,
 				},
 			},
 		}),
+		Error: nil,
 	}
+}
+
+func testPackageIdentity(namespace string) deployedPackageIdentity {
+	id := "test-package"
+	if namespace != "" {
+		id = namespace + ":" + id
+	}
+	return deployedPackageIdentity{
+		ID:        id,
+		Name:      "test-package",
+		Namespace: namespace,
+		Package: withPackageDefinition(zarfState.DeployedPackage{
+			Name:              "test-package",
+			NamespaceOverride: namespace,
+		}, zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{Name: "test-package"}}),
+	}
+}
+
+func TestPackageResource_Deploy_VariableModels(t *testing.T) {
+	packageLayout := *newTestPackageLayout(t, zarfAPI.Package{
+		Metadata: zarfAPI.PackageMetadata{
+			Name:        "test-package",
+			Description: "Test package",
+			Version:     "0.0.1",
+		},
+		Components: []zarfAPI.Component{{
+			Name:     "test-required-component-0",
+			Optional: false,
+		}},
+	})
 
 	tests := []struct {
 		name                   string
@@ -910,10 +948,6 @@ func TestPackageResource_Upsert_VariableModels(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mockPackager := &MockPackager{}
 			mockPackageComponentFilter := &MockPackageComponentFilter{}
-			mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(
-				&packageLayout,
-				nil,
-			)
 			mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, nil)
 			mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
 
@@ -923,7 +957,7 @@ func TestPackageResource_Upsert_VariableModels(t *testing.T) {
 				WithSensitiveVars(tc.sensitiveVars),
 			)
 
-			_, err := packageResource.upsert(testCtx(t), testModel)
+			_, err := packageResource.upsertVerifiedPackage(testCtx(t), testModel, &packageLayout)
 			assert.NoError(t, err)
 
 			// Check that Deploy was called and the variables map was provided with the correct values
@@ -940,8 +974,8 @@ func TestPackageResource_Upsert_VariableModels(t *testing.T) {
 	}
 }
 
-func TestPackageResource_Upsert_ForceHelmSSAConflicts(t *testing.T) {
-	packageLayout := newValidLoadPackageResult().Layout
+func TestPackageResource_Deploy_ForceHelmSSAConflicts(t *testing.T) {
+	packageLayout := newValidLoadPackageResult(t).Layout
 
 	tests := []struct {
 		name                  string
@@ -961,7 +995,6 @@ func TestPackageResource_Upsert_ForceHelmSSAConflicts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mockPackager := &MockPackager{}
 			mockPackageComponentFilter := &MockPackageComponentFilter{}
-			mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil)
 			mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, nil)
 			mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
 
@@ -970,7 +1003,7 @@ func TestPackageResource_Upsert_ForceHelmSSAConflicts(t *testing.T) {
 			}
 			packageResource := NewPackageResource(providerCfg, mockPackager, mockPackageComponentFilter, nil).(*PackageResource)
 
-			_, err := packageResource.upsert(testCtx(t), NewTestPackageResourceModel())
+			_, err := packageResource.upsertVerifiedPackage(testCtx(t), NewTestPackageResourceModel(), packageLayout)
 			assert.NoError(t, err)
 
 			for _, call := range mockPackager.Calls {
@@ -983,7 +1016,7 @@ func TestPackageResource_Upsert_ForceHelmSSAConflicts(t *testing.T) {
 	}
 }
 
-func TestPackageResource_UpsertNegotiatesPackageSourceAndPreservesRegistryOptions(t *testing.T) {
+func TestPackageResource_CreateNegotiatesPackageSourceAndPreservesRegistryOptions(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
@@ -992,7 +1025,7 @@ func TestPackageResource_UpsertNegotiatesPackageSourceAndPreservesRegistryOption
 	mockPackager := &MockPackager{}
 	mockPackageComponentFilter := &MockPackageComponentFilter{}
 	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).
-		Return(newValidLoadPackageResult().Layout, nil)
+		Return(newValidLoadPackageResult(t).Layout, nil)
 	mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).
 		Return(packager.DeployResult{}, nil)
 	mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
@@ -1001,10 +1034,12 @@ func TestPackageResource_UpsertNegotiatesPackageSourceAndPreservesRegistryOption
 		InsecureForceHTTP:           true,
 		InsecureSkipTLSVerification: true,
 	}
-	packageResource := NewPackageResource(providerConfig, mockPackager, mockPackageComponentFilter, nil).(*PackageResource)
+	cluster := &MockCluster{}
+	cluster.On("NewWithWait", mock.Anything).Return(newFakeCluster(), nil).Once()
+	packageResource := NewPackageResource(providerConfig, mockPackager, mockPackageComponentFilter, cluster).(*PackageResource)
 	model := NewTestPackageResourceModel(WithSource(testOCISource(server.URL)))
 
-	_, err := packageResource.upsert(testCtx(t), model)
+	_, err := packageResource.deployAsNew(testCtx(t), model)
 	require.NoError(t, err)
 
 	var loadOptions zarfPackager.LoadOptions
@@ -1031,7 +1066,7 @@ func TestPackageResource_LoadPackageLayoutForInspectionUsesNegotiatedSourceOptio
 
 	mockPackager := &MockPackager{}
 	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).
-		Return(newValidLoadPackageResult().Layout, nil)
+		Return(newValidLoadPackageResult(t).Layout, nil)
 	packageResource := NewPackageResource(
 		&udsProviderConfig{InsecureForceHTTP: true},
 		mockPackager,
@@ -1049,7 +1084,7 @@ func TestPackageResource_LoadPackageLayoutForInspectionUsesNegotiatedSourceOptio
 	assert.True(t, loadOptions.PlainHTTP)
 }
 
-func TestPackageResource_Upsert_SetVariables(t *testing.T) {
+func TestPackageResource_Deploy_SetVariables(t *testing.T) {
 	cases := []struct {
 		name                        string
 		deployedPackageSetVariables map[string]DeployedVar
@@ -1100,27 +1135,23 @@ func TestPackageResource_Upsert_SetVariables(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			packageLayout := layout.PackageLayout{
-				PackageDefinition: zarfAPI.NewPackageDefinitionFromV1alpha1(v1alpha1.ZarfPackage{
-					Metadata: v1alpha1.ZarfMetadata{
-						Name:        "test-package",
-						Description: "Test package",
-						Version:     "0.0.1",
+			packageLayout := *newTestPackageLayout(t, zarfAPI.Package{
+				Metadata: zarfAPI.PackageMetadata{
+					Name:        "test-package",
+					Description: "Test package",
+					Version:     "0.0.1",
+				},
+				Components: []zarfAPI.Component{
+					{
+						Name:     "test-required-component-0",
+						Optional: false,
+						Default:  false,
 					},
-					Components: []v1alpha1.ZarfComponent{
-						{
-							Name:     "test-required-component-0",
-							Required: helpers.BoolPtr(true),
-							Default:  false,
-						},
-					},
-				}),
-			}
+				},
+			})
 
 			mockPackager := &MockPackager{}
 			mockPackageComponentFilter := &MockPackageComponentFilter{}
-
-			mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(&packageLayout, nil)
 
 			deployRes := packager.DeployResult{VariableConfig: buildVCFromCondensedMap(tc.deployedPackageSetVariables)}
 			mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(deployRes, nil)
@@ -1130,7 +1161,7 @@ func TestPackageResource_Upsert_SetVariables(t *testing.T) {
 
 			testModel := NewTestPackageResourceModel()
 
-			plan, err := packageResource.upsert(testCtx(t), testModel)
+			plan, err := packageResource.upsertVerifiedPackage(testCtx(t), testModel, &packageLayout)
 			assert.NoError(t, err)
 
 			gotSetVars, err := readStringMap(context.Background(), plan.SetVariables)
@@ -1145,22 +1176,14 @@ func TestPackageResource_Upsert_SetVariables(t *testing.T) {
 
 // Ensure provider can export values coming from deployResult.Values
 // including structured values which should be YAML-encoded in the exported map.
-func TestPackageResource_Upsert_DeployValues_NotPersisted(t *testing.T) {
-	packageLayout := layout.PackageLayout{
-		PackageDefinition: zarfAPI.NewPackageDefinitionFromV1alpha1(v1alpha1.ZarfPackage{
-			Metadata: v1alpha1.ZarfMetadata{
-				Name:        "test-package",
-				Description: "Test package",
-				Version:     "0.0.1",
-			},
-			Components: []v1alpha1.ZarfComponent{{Name: "test-required-component-0", Required: helpers.BoolPtr(true)}},
-		}),
-	}
+func TestPackageResource_DeployValues_NotPersisted(t *testing.T) {
+	packageLayout := *newTestPackageLayout(t, zarfAPI.Package{
+		Metadata:   zarfAPI.PackageMetadata{Name: "test-package", Description: "Test package", Version: "0.0.1"},
+		Components: []zarfAPI.Component{{Name: "test-required-component-0", Optional: false}},
+	})
 
 	mockPackager := &MockPackager{}
 	mockPackageComponentFilter := &MockPackageComponentFilter{}
-
-	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(&packageLayout, nil)
 
 	// Build deploy result with Values containing a plain string and a structured value
 	structured := map[string]any{"a": 1, "b": "x"}
@@ -1178,7 +1201,7 @@ func TestPackageResource_Upsert_DeployValues_NotPersisted(t *testing.T) {
 
 	testModel := NewTestPackageResourceModel()
 
-	plan, err := packageResource.upsert(testCtx(t), testModel)
+	plan, err := packageResource.upsertVerifiedPackage(testCtx(t), testModel, &packageLayout)
 	assert.NoError(t, err)
 
 	// Ensure deployResult.Values are not included in set_variables (only SetVariables are persisted)
@@ -1199,18 +1222,15 @@ func TestPackageResource_Upsert_DeployValues_NotPersisted(t *testing.T) {
 }
 
 // Ensure input-provided vars / sensitive_vars are NOT persisted into computed maps
-func TestPackageResource_Upsert_InputVars_NotPersisted(t *testing.T) {
-	packageLayout := layout.PackageLayout{
-		PackageDefinition: zarfAPI.NewPackageDefinitionFromV1alpha1(v1alpha1.ZarfPackage{
-			Metadata:   v1alpha1.ZarfMetadata{Name: "test-package"},
-			Components: []v1alpha1.ZarfComponent{{Name: "test-required-component-0", Required: helpers.BoolPtr(true)}},
-		}),
-	}
+func TestPackageResource_Deploy_InputVars_NotPersisted(t *testing.T) {
+	packageLayout := *newTestPackageLayout(t, zarfAPI.Package{
+		Metadata:   zarfAPI.PackageMetadata{Name: "test-package"},
+		Components: []zarfAPI.Component{{Name: "test-required-component-0", Optional: false}},
+	})
 
 	mockPackager := &MockPackager{}
 	mockPackageComponentFilter := &MockPackageComponentFilter{}
 
-	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(&packageLayout, nil)
 	// Deploy returns empty result (no runtime set variables)
 	mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, nil)
 	mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
@@ -1223,7 +1243,7 @@ func TestPackageResource_Upsert_InputVars_NotPersisted(t *testing.T) {
 		WithSensitiveVars([]VariableModel{{Name: types.StringValue("INP_SECRET"), Value: types.StringValue("val-secret")}}),
 	)
 
-	plan, err := packageResource.upsert(testCtx(t), testModel)
+	plan, err := packageResource.upsertVerifiedPackage(testCtx(t), testModel, &packageLayout)
 	assert.NoError(t, err)
 
 	setVars := map[string]string{}
@@ -1249,18 +1269,15 @@ func TestPackageResource_Upsert_InputVars_NotPersisted(t *testing.T) {
 
 // When no runtime SetVariables are produced, the provider should return an
 // empty `set_variables` map (not null) so callers can safely index into it.
-func TestPackageResource_Upsert_SetVariables_EmptyAndNull(t *testing.T) {
-	packageLayout := layout.PackageLayout{
-		PackageDefinition: zarfAPI.NewPackageDefinitionFromV1alpha1(v1alpha1.ZarfPackage{
-			Metadata:   v1alpha1.ZarfMetadata{Name: "test-package"},
-			Components: []v1alpha1.ZarfComponent{{Name: "test-required-component-0", Required: helpers.BoolPtr(true)}},
-		}),
-	}
+func TestPackageResource_Deploy_SetVariables_EmptyAndNull(t *testing.T) {
+	packageLayout := *newTestPackageLayout(t, zarfAPI.Package{
+		Metadata:   zarfAPI.PackageMetadata{Name: "test-package"},
+		Components: []zarfAPI.Component{{Name: "test-required-component-0", Optional: false}},
+	})
 
 	mockPackager := &MockPackager{}
 	mockPackageComponentFilter := &MockPackageComponentFilter{}
 
-	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(&packageLayout, nil)
 	// Deploy returns an empty result (no VariableConfig)
 	mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, nil)
 	mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
@@ -1269,7 +1286,7 @@ func TestPackageResource_Upsert_SetVariables_EmptyAndNull(t *testing.T) {
 
 	// Case A: No set variables configured and no deploy results
 	testModelNull := NewTestPackageResourceModel()
-	planNull, err := packageResource.upsert(testCtx(t), testModelNull)
+	planNull, err := packageResource.upsertVerifiedPackage(testCtx(t), testModelNull, &packageLayout)
 	assert.NoError(t, err)
 	exportedNull := map[string]string{}
 	diags := planNull.SetVariables.ElementsAs(context.Background(), &exportedNull, false)
@@ -1278,7 +1295,7 @@ func TestPackageResource_Upsert_SetVariables_EmptyAndNull(t *testing.T) {
 
 	// Case B: no runtime set variables (legacy export flag removed)
 	testModelEmpty := NewTestPackageResourceModel()
-	planEmpty, err := packageResource.upsert(testCtx(t), testModelEmpty)
+	planEmpty, err := packageResource.upsertVerifiedPackage(testCtx(t), testModelEmpty, &packageLayout)
 	assert.NoError(t, err)
 	exportedEmpty := map[string]string{}
 	diags2 := planEmpty.SetVariables.ElementsAs(context.Background(), &exportedEmpty, false)
@@ -1289,11 +1306,10 @@ func TestPackageResource_Upsert_SetVariables_EmptyAndNull(t *testing.T) {
 	mockPackageComponentFilter.AssertExpectations(t)
 }
 
-func TestPackageResource_Upsert_PopulatesDeploymentState(t *testing.T) {
-	packageLayout := newValidLoadPackageResult().Layout
+func TestPackageResource_Deploy_PopulatesDeploymentState(t *testing.T) {
+	packageLayout := newValidLoadPackageResult(t).Layout
 	mockCluster := &MockCluster{}
 	mockPackager := &MockPackager{}
-	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil).Once()
 	mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{
 		DeployedComponents: []zarfState.DeployedComponent{
 			{Name: "test-optional-default-component-0", Status: zarfState.ComponentStatusSucceeded, InstalledCharts: []zarfState.InstalledChart{
@@ -1306,9 +1322,9 @@ func TestPackageResource_Upsert_PopulatesDeploymentState(t *testing.T) {
 	mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
 
 	packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, mockCluster).(*PackageResource)
-	plan, err := packageResource.upsert(testCtx(t), NewTestPackageResourceModel(
+	plan, err := packageResource.upsertVerifiedPackage(testCtx(t), NewTestPackageResourceModel(
 		WithOptionalComponents([]string{"test-optional-default-component-0"}),
-	))
+	), packageLayout)
 	require.NoError(t, err)
 
 	metadata := plan.Metadata.Attributes()
@@ -1338,6 +1354,9 @@ func TestPackageResource_Upsert_PopulatesDeploymentState(t *testing.T) {
 func TestPackageResource_CreateRecoveryPreservesState(t *testing.T) {
 	tests := []struct {
 		name                 string
+		componentSucceeded   bool
+		packageEvents        []zarfState.PackageEvent
+		expectedStatus       string
 		deployError          error
 		writePackageState    bool
 		waitForDeployTimeout bool
@@ -1349,6 +1368,29 @@ func TestPackageResource_CreateRecoveryPreservesState(t *testing.T) {
 		createTimeout        string
 		expectedErrors       []string
 	}{
+		{
+			name:               "state write failure recovers incomplete record without reporting success",
+			deployError:        errors.New("deployment record write failed"),
+			componentSucceeded: true,
+			packageEvents:      []zarfState.PackageEvent{{Type: zarfState.EventTypeDeploy, Outcome: zarfState.EventOutcomeInProgress}},
+			expectedStatus:     "Deploying",
+			writePackageState:  true,
+			expectState:        true,
+			digest:             "sha256:incomplete",
+			generation:         2,
+			expectedErrors:     []string{"deployment record write failed"},
+		},
+		{
+			name:               "failed success hook recovers identity with failed package status",
+			deployError:        errors.New("unable to run component success action"),
+			componentSucceeded: true,
+			packageEvents:      []zarfState.PackageEvent{{Type: zarfState.EventTypeDeploy, Outcome: zarfState.EventOutcomeFailed}},
+			writePackageState:  true,
+			expectState:        true,
+			digest:             "sha256:hook-failed",
+			generation:         2,
+			expectedErrors:     []string{"unable to run component success action"},
+		},
 		{
 			name:                 "deployment failure recovers package state",
 			deployError:          errors.New("deployment failed"),
@@ -1367,7 +1409,7 @@ func TestPackageResource_CreateRecoveryPreservesState(t *testing.T) {
 			expectState:       true,
 			digest:            "sha256:recovered",
 			generation:        5,
-			expectedErrors:    []string{"context deadline exceeded"},
+			expectedErrors:    []string{"could not retrieve the deployed package from the cluster"},
 		},
 		{
 			name:           "deployment failure without package state",
@@ -1378,18 +1420,22 @@ func TestPackageResource_CreateRecoveryPreservesState(t *testing.T) {
 			name:           "deployment failure with recovery query error",
 			deployError:    errors.New("deployment failed"),
 			recoveryError:  errors.New("state query failed"),
-			expectedErrors: []string{"deployment failed", "state query failed"},
+			expectedErrors: []string{"deployment failed", "could not retrieve the deployed package from the cluster"},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			packageLayout := newValidLoadPackageResult().Layout
-			deployedPackage := newLifecycleDeployedPackage(packageLayout,
+			packageLayout := newValidLoadPackageResult(t).Layout
+			deployedPackage := newLifecycleDeployedPackage(t, packageLayout,
 				zarfState.DeployedComponent{Name: "test-required-component-0", Status: zarfState.ComponentStatusFailed},
 			)
 			deployedPackage.Digest = tc.digest
 			deployedPackage.Generation = tc.generation
+			deployedPackage.Events = tc.packageEvents
+			if tc.componentSucceeded {
+				deployedPackage.DeployedComponents[0].Status = zarfState.ComponentStatusSucceeded
+			}
 
 			emptyCluster := newFakeCluster()
 			recoveryClientset := fake.NewSimpleClientset()
@@ -1459,15 +1505,19 @@ func TestPackageResource_CreateRecoveryPreservesState(t *testing.T) {
 			assert.Equal(t, computePackageID("", "test-package"), state.ID.ValueString())
 			assert.Equal(t, "amd64", state.Architecture.ValueString())
 			assert.Equal(t, tc.digest, state.SourceDigest.ValueString())
-			assertPackageMetadata(t, state.Metadata, "Failed", int64(tc.generation), tc.digest)
+			expectedStatus := tc.expectedStatus
+			if expectedStatus == "" {
+				expectedStatus = "Failed"
+			}
+			assertPackageMetadata(t, state.Metadata, expectedStatus, int64(tc.generation), tc.digest)
 			assert.Equal(t, types.MapValueMust(types.StringType, map[string]attr.Value{}), state.SetVariables)
 		})
 	}
 }
 
 func TestPackageResource_CreateSuccessfulDeploymentRefreshesState(t *testing.T) {
-	packageLayout := newValidLoadPackageResult().Layout
-	deployedPackage := newLifecycleDeployedPackage(packageLayout,
+	packageLayout := newValidLoadPackageResult(t).Layout
+	deployedPackage := newLifecycleDeployedPackage(t, packageLayout,
 		zarfState.DeployedComponent{Name: "test-required-component-0", Status: zarfState.ComponentStatusSucceeded},
 		zarfState.DeployedComponent{Name: "test-optional-non-default-component-0", Status: zarfState.ComponentStatusSucceeded},
 	)
@@ -1477,7 +1527,7 @@ func TestPackageResource_CreateSuccessfulDeploymentRefreshesState(t *testing.T) 
 	mockCluster := &MockCluster{}
 	mockCluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{Clientset: clientset}, nil).Twice()
 	mockPackager := &MockPackager{}
-	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil).Once()
+	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil).Twice()
 	mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Run(func(_ mock.Arguments) {
 		_, err := clientset.CoreV1().Secrets(zarfState.ZarfNamespaceName).Create(
 			context.Background(),
@@ -1510,7 +1560,7 @@ func TestPackageResource_CreateSuccessfulDeploymentRefreshesState(t *testing.T) 
 }
 
 func TestPackageResource_CreatePreflightFailureDoesNotDeployOrPersistState(t *testing.T) {
-	packageLayout := newValidLoadPackageResult().Layout
+	packageLayout := newValidLoadPackageResult(t).Layout
 	mockCluster := &MockCluster{}
 	mockCluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{}, errors.New("state query failed")).Once()
 	mockPackager := &MockPackager{}
@@ -1528,9 +1578,8 @@ func TestPackageResource_CreatePreflightFailureDoesNotDeployOrPersistState(t *te
 }
 
 func TestPackageResource_CreateSignatureFailureDoesNotAdoptExistingPackage(t *testing.T) {
-	packageLayout := newValidLoadPackageResult().Layout
-	packageLayout.PackageDefinition.SetBuildSigned(true)
-	existingPackage := newLifecycleDeployedPackage(packageLayout)
+	packageLayout := markTestPackageSigned(t, newValidLoadPackageResult(t).Layout)
+	existingPackage := newLifecycleDeployedPackage(t, packageLayout)
 	cluster := &zarfCluster.Cluster{
 		Clientset: fake.NewSimpleClientset(newPackageStateSecret(t, existingPackage)),
 	}
@@ -1545,7 +1594,7 @@ func TestPackageResource_CreateSignatureFailureDoesNotAdoptExistingPackage(t *te
 		return errors.New("signature verification failed")
 	}
 
-	resp := runCreateLifecycleTest(t, packageResource, newCreateLifecycleModel(WithSignatureVerificationEnabled(true)))
+	resp := runCreateLifecycleTest(t, packageResource, newCreateLifecycleModel(WithPublicKey("test-public-key")))
 
 	require.True(t, resp.Diagnostics.HasError())
 	assert.Contains(t, resp.Diagnostics.Errors()[0].Detail(), "signature verification failed")
@@ -1554,14 +1603,14 @@ func TestPackageResource_CreateSignatureFailureDoesNotAdoptExistingPackage(t *te
 	mockPackager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
 }
 
-func TestPackageResource_UpsertLoadedPackagePreDeploymentFailureIsNotMarkedAsAttempted(t *testing.T) {
-	packageLayout := newValidLoadPackageResult().Layout
+func TestPackageResource_UpsertVerifiedPackagePreDeploymentFailureIsNotMarkedAsAttempted(t *testing.T) {
+	packageLayout := newValidLoadPackageResult(t).Layout
 	mockPackager := &MockPackager{}
 	packageResource := NewPackageResource(nil, mockPackager, nil, nil).(*PackageResource)
 	plan := newCreateLifecycleModel()
 	plan.Values = types.DynamicUnknown()
 
-	_, err := packageResource.upsertLoadedPackage(testCtx(t), plan, packageLayout)
+	_, err := packageResource.upsertVerifiedPackage(testCtx(t), plan, packageLayout)
 
 	require.ErrorContains(t, err, "values must be known")
 	var deploymentErr *deploymentAttemptedError
@@ -1570,7 +1619,7 @@ func TestPackageResource_UpsertLoadedPackagePreDeploymentFailureIsNotMarkedAsAtt
 }
 
 func TestPackageResource_CreateSuccessfulDeploymentWithoutStateSecretRetainsFallbackMetadata(t *testing.T) {
-	packageLayout := newValidLoadPackageResult().Layout
+	packageLayout := newValidLoadPackageResult(t).Layout
 	mockCluster := &MockCluster{}
 	mockCluster.On("NewWithWait", mock.Anything).Return(newFakeCluster(), nil).Twice()
 	mockPackager := &MockPackager{}
@@ -1586,48 +1635,267 @@ func TestPackageResource_CreateSuccessfulDeploymentWithoutStateSecretRetainsFall
 	require.False(t, resp.Diagnostics.HasError(), "create diagnostics: %v", resp.Diagnostics)
 	state := requirePackageState(t, resp.State)
 	metadata := state.Metadata.Attributes()
-	assert.Equal(t, packageLayout.AsV1alpha1().Metadata.Name, metadata["name"].(types.String).ValueString())
-	assert.Equal(t, packageLayout.AsV1alpha1().Metadata.Description, metadata["description"].(types.String).ValueString())
-	assert.Equal(t, packageLayout.AsV1alpha1().Metadata.Version, metadata["version"].(types.String).ValueString())
+	assert.Equal(t, packageLayout.Definition().Metadata.Name, metadata["name"].(types.String).ValueString())
+	assert.Equal(t, packageLayout.Definition().Metadata.Description, metadata["description"].(types.String).ValueString())
+	assert.Equal(t, packageLayout.Definition().Metadata.Version, metadata["version"].(types.String).ValueString())
 	assertPackageMetadata(t, state.Metadata, "Succeeded", 0, packageLayout.Digest())
 }
 
-func TestPackageResource_UpdateSuccessfulDeploymentWithoutStateSecretRetainsFallbackMetadata(t *testing.T) {
-	packageLayout := newValidLoadPackageResult().Layout
+func TestPackageResource_CreateDoesNotPersistInconsistentRefreshedOrRecoveredIdentity(t *testing.T) {
+	tests := []struct {
+		name        string
+		deployError error
+		mutate      func(*zarfState.DeployedPackage)
+	}{
+		{name: "refreshed name mismatch", mutate: func(pkg *zarfState.DeployedPackage) { pkg.Name = "other" }},
+		{name: "refreshed namespace mismatch", mutate: func(pkg *zarfState.DeployedPackage) { pkg.NamespaceOverride = "other" }},
+		{name: "refreshed metadata name mismatch", mutate: func(pkg *zarfState.DeployedPackage) { *pkg = withPackageMetadataName(*pkg, "other") }},
+		{name: "recovered name mismatch", deployError: errors.New("deployment failed"), mutate: func(pkg *zarfState.DeployedPackage) { pkg.Name = "other" }},
+		{name: "recovered namespace mismatch", deployError: errors.New("deployment failed"), mutate: func(pkg *zarfState.DeployedPackage) { pkg.NamespaceOverride = "other" }},
+		{name: "recovered metadata name mismatch", deployError: errors.New("deployment failed"), mutate: func(pkg *zarfState.DeployedPackage) { *pkg = withPackageMetadataName(*pkg, "other") }},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			packageLayout := newValidLoadPackageResult(t).Layout
+			expectedPackage := newLifecycleDeployedPackage(t, packageLayout)
+			inconsistentPackage := expectedPackage
+			tc.mutate(&inconsistentPackage)
+			secret := newPackageStateSecret(t, inconsistentPackage)
+			secret.Name = expectedPackage.GetSecretName()
+			inconsistentCluster := &zarfCluster.Cluster{Clientset: fake.NewSimpleClientset(secret)}
+
+			cluster := &MockCluster{}
+			cluster.On("NewWithWait", mock.Anything).Return(newFakeCluster(), nil).Once()
+			cluster.On("NewWithWait", mock.Anything).Return(inconsistentCluster, nil).Once()
+			if tc.deployError == nil {
+				cluster.On("NewWithWait", mock.Anything).Return(inconsistentCluster, nil).Once()
+			}
+			mockPackager := &MockPackager{}
+			mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil).Once()
+			mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, tc.deployError).Once()
+			filter := &MockPackageComponentFilter{}
+			filter.On("ForDeploy", mock.Anything).Return(mock.Anything).Once()
+			packageResource := NewPackageResource(nil, mockPackager, filter, cluster).(*PackageResource)
+
+			resp := runCreateLifecycleTest(t, packageResource, newCreateLifecycleModel())
+
+			require.True(t, resp.Diagnostics.HasError())
+			details := make([]string, 0, len(resp.Diagnostics.Errors()))
+			for _, diagnostic := range resp.Diagnostics.Errors() {
+				details = append(details, diagnostic.Detail())
+			}
+			assert.Contains(t, strings.Join(details, "\n"), "identity recorded in state")
+			assertNoPackageState(t, resp.State)
+			mockPackager.AssertExpectations(t)
+		})
+	}
+}
+
+func TestPackageResource_UpdateWithoutStateSecretIsBlocked(t *testing.T) {
 	mockCluster := &MockCluster{}
 	mockCluster.On("NewWithWait", mock.Anything).Return(newFakeCluster(), nil).Once()
 	mockPackager := &MockPackager{}
-	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil).Once()
-	mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, nil).Once()
 	mockPackageComponentFilter := &MockPackageComponentFilter{}
-	mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything).Once()
 
 	packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, mockCluster).(*PackageResource)
 	stateModel := NewTestPackageResourceModel(
 		WithTimeout("30m"),
 		WithDeployedState(),
-		WithDeployedPackageIdentity(packageLayout.AsV1alpha1().Metadata.Name),
+		WithDeployedPackageIdentity("test-package"),
 	)
 	planModel := stateModel
 	planModel.Source = types.StringValue("oci://ghcr.io/defenseunicorns/packages/test:updated")
 
 	resp := runUpdateLifecycleTest(t, packageResource, planModel, stateModel)
 
-	require.False(t, resp.Diagnostics.HasError(), "update diagnostics: %v", resp.Diagnostics)
-	updated := requirePackageState(t, resp.State)
-	assertPackageMetadata(t, updated.Metadata, "Succeeded", 0, packageLayout.Digest())
+	require.True(t, resp.Diagnostics.HasError())
+	assert.Contains(t, resp.Diagnostics.Errors()[0].Detail(), "no longer exists")
+	mockPackager.AssertNotCalled(t, "LoadPackage", mock.Anything, mock.Anything, mock.Anything)
+	mockPackager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
+}
+
+func TestPackageResource_UpdateSignatureFailureDoesNotRemoveOptionalComponent(t *testing.T) {
+	packageLayout := markTestPackageSigned(t, newValidLoadPackageResult(t).Layout)
+	deployed := newLifecycleDeployedPackage(t, packageLayout, zarfState.DeployedComponent{Name: "metrics"})
+	cluster := &MockCluster{}
+	cluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{
+		Clientset: fake.NewSimpleClientset(newPackageStateSecret(t, deployed)),
+	}, nil).Maybe()
+	packager := &MockPackager{}
+	// Update inspects the canonical name, then loads the source for the removal preflight.
+	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil).Twice()
+	packager.On("GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Return(zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{Name: deployed.Name}, Components: []zarfAPI.Component{{Name: "metrics", Optional: true}}}, nil).Maybe()
+	packager.On("Remove", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	filter := &MockPackageComponentFilter{}
+	filter.On("ForRemove", mock.Anything).Return(mock.Anything).Maybe()
+	r := NewPackageResource(nil, packager, filter, cluster).(*PackageResource)
+	r.verifyPackageSignatureFunc = func(context.Context, *layout.PackageLayout, zarfSigning.VerifyBlobOptions) error {
+		return errors.New("signature verification failed")
+	}
+
+	state := NewTestPackageResourceModel(WithTimeout("30m"), WithDeployedState(), WithOptionalComponents([]string{"metrics"}), WithPublicKey("test-public-key"))
+	state.ID = types.StringValue(deployed.Name)
+	state.Name = types.StringValue(deployed.Name)
+	plan := state
+	WithOptionalComponents([]string{})(&plan)
+	resp := runUpdateLifecycleTest(t, r, plan, state)
+
+	require.True(t, resp.Diagnostics.HasError())
+	assert.Contains(t, resp.Diagnostics.Errors()[0].Detail(), "signature verification failed")
+	assert.True(t, resp.State.Raw.IsNull(), "failed Update must leave prior state intact")
+	filter.AssertNotCalled(t, "ForRemove", mock.Anything)
+	packager.AssertNotCalled(t, "GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	packager.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
+	packager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
+	packager.AssertExpectations(t)
+}
+
+func TestPackageResource_UpdateRejectsAliasBeforeMutation(t *testing.T) {
+	packageLayout := newValidLoadPackageResult(t).Layout
+	alias := withPackageDefinition(zarfState.DeployedPackage{
+		Name: "test-package-alias",
+	}, zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{
+		Name: "test-package-alias",
+	}})
+	cluster := &MockCluster{}
+	cluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{
+		Clientset: fake.NewSimpleClientset(newPackageStateSecret(t, alias)),
+	}, nil).Once()
+	packager := &MockPackager{}
+	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil).Once()
+	filter := &MockPackageComponentFilter{}
+	resource := NewPackageResource(nil, packager, filter, cluster).(*PackageResource)
+
+	stateModel := NewTestPackageResourceModel(WithTimeout("30m"), WithDeployedState())
+	stateModel.ID = types.StringValue(alias.Name)
+	stateModel.Name = types.StringValue(alias.Name)
+	planModel := stateModel
+	planModel.Source = types.StringValue("oci://ghcr.io/defenseunicorns/packages/test:updated")
+
+	resp := runUpdateLifecycleTest(t, resource, planModel, stateModel)
+
+	require.True(t, resp.Diagnostics.HasError())
+	assert.Equal(t, "Cannot manage package whose deployed name differs from its package-defined name", resp.Diagnostics.Errors()[0].Summary())
+	assert.Contains(t, resp.Diagnostics.Errors()[0].Detail(), "test-package-alias")
+	assert.Contains(t, resp.Diagnostics.Errors()[0].Detail(), "test-package")
+	assert.Contains(t, resp.Diagnostics.Errors()[0].Detail(), "tofu state rm")
+	assert.True(t, resp.State.Raw.IsNull(), "Update must not write partial state on rejection")
+	packager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
+	packager.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
+	filter.AssertNotCalled(t, "ForDeploy", mock.Anything)
+	filter.AssertNotCalled(t, "ForRemove", mock.Anything)
+}
+
+func TestPackageResource_UpdateIdentityAndSourceFailuresBlockAllMutations(t *testing.T) {
+	canonical := withPackageDefinition(zarfState.DeployedPackage{
+		Name: "test-pkg",
+	}, zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{Name: "test-pkg"}})
+	tests := []struct {
+		name       string
+		pkg        *zarfState.DeployedPackage
+		clusterErr error
+		loadErr    error
+	}{
+		{name: "returned name mismatch", pkg: func() *zarfState.DeployedPackage { p := canonical; p.Name = "other"; return &p }()},
+		{name: "returned namespace mismatch", pkg: func() *zarfState.DeployedPackage { p := canonical; p.NamespaceOverride = "other"; return &p }()},
+		{name: "returned metadata mismatch", pkg: func() *zarfState.DeployedPackage { p := withPackageMetadataName(canonical, "other"); return &p }()},
+		{name: "cluster lookup failure", clusterErr: errors.New("sentinel-cluster-secret")},
+		{name: "source inspection failure", pkg: &canonical, loadErr: errors.New("sentinel-source-secret")},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clientset := fake.NewSimpleClientset()
+			if tc.pkg != nil {
+				secret := newPackageStateSecret(t, *tc.pkg)
+				secret.Name = canonical.GetSecretName()
+				clientset = fake.NewSimpleClientset(secret)
+			}
+			cluster := &MockCluster{}
+			if tc.clusterErr != nil {
+				cluster.On("NewWithWait", mock.Anything).Return((*zarfCluster.Cluster)(nil), tc.clusterErr).Once()
+			} else {
+				cluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{Clientset: clientset}, nil).Once()
+			}
+			packager := &MockPackager{}
+			if tc.loadErr != nil {
+				packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return((*layout.PackageLayout)(nil), tc.loadErr).Once()
+			}
+			filter := &MockPackageComponentFilter{}
+			packageResource := NewPackageResource(nil, packager, filter, cluster).(*PackageResource)
+			stateModel := NewTestPackageResourceModel(
+				WithTimeout("30m"),
+				WithDeployedState(),
+				WithComponents(NewComponentModelsFromNames([]string{"legacy"})),
+				WithOptionalComponents([]string{"optional"}),
+			)
+			planModel := stateModel
+			planModel.Source = types.StringValue("oci://ghcr.io/defenseunicorns/packages/test:updated")
+			WithComponents(NewComponentModelsFromNames(nil))(&planModel)
+			WithOptionalComponents([]string{})(&planModel)
+
+			resp := runUpdateLifecycleTest(t, packageResource, planModel, stateModel)
+
+			require.True(t, resp.Diagnostics.HasError())
+			assert.True(t, resp.State.Raw.IsNull(), "Update must retain prior state by not writing response state")
+			detail := resp.Diagnostics.Errors()[0].Detail()
+			assert.NotContains(t, detail, "sentinel-cluster-secret")
+			assert.NotContains(t, detail, "sentinel-source-secret")
+			filter.AssertNotCalled(t, "ForRemove", mock.Anything)
+			filter.AssertNotCalled(t, "ForDeploy", mock.Anything)
+			packager.AssertNotCalled(t, "GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			packager.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
+			packager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
+		})
+	}
+}
+
+func TestPackageResource_UpdateRejectsCanonicalNameChangedBeforeDeploy(t *testing.T) {
+	canonicalLayout := newTestPackageLayout(t, zarfAPI.Package{
+		Metadata: zarfAPI.PackageMetadata{Name: "test-pkg"},
+	})
+	changedLayout := newTestPackageLayout(t, zarfAPI.Package{
+		Metadata: zarfAPI.PackageMetadata{Name: "changed-name"},
+	})
+	deployed := withPackageDefinition(zarfState.DeployedPackage{
+		Name: "test-pkg",
+	}, zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{Name: "test-pkg"}})
+	cluster := &MockCluster{}
+	cluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{
+		Clientset: fake.NewSimpleClientset(newPackageStateSecret(t, deployed)),
+	}, nil).Once()
+	packager := &MockPackager{}
+	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(canonicalLayout, nil).Once()
+	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(changedLayout, nil).Once()
+	filter := &MockPackageComponentFilter{}
+	packageResource := NewPackageResource(nil, packager, filter, cluster).(*PackageResource)
+	stateModel := NewTestPackageResourceModel(WithTimeout("30m"), WithDeployedState())
+	planModel := stateModel
+	planModel.Source = types.StringValue("oci://ghcr.io/defenseunicorns/packages/test:updated")
+
+	resp := runUpdateLifecycleTest(t, packageResource, planModel, stateModel)
+
+	require.True(t, resp.Diagnostics.HasError())
+	assert.Equal(t, "Cannot manage package whose deployed name differs from its package-defined name", resp.Diagnostics.Errors()[0].Summary())
+	assert.Contains(t, resp.Diagnostics.Errors()[0].Detail(), "changed-name")
+	assert.True(t, resp.State.Raw.IsNull(), "Update must not rewrite state after a late canonical-name mismatch")
+	packager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
+	packager.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
+	filter.AssertNotCalled(t, "ForDeploy", mock.Anything)
 }
 
 func TestPackageResource_CreateDuplicatePackageDoesNotAdoptState(t *testing.T) {
-	packageLayout := newValidLoadPackageResult().Layout
-	deployedPackage := newLifecycleDeployedPackage(packageLayout)
+	packageLayout := newValidLoadPackageResult(t).Layout
+	deployedPackage := newLifecycleDeployedPackage(t, packageLayout)
 	cluster := &zarfCluster.Cluster{
 		Clientset: fake.NewSimpleClientset(newPackageStateSecret(t, deployedPackage)),
 	}
 	mockCluster := &MockCluster{}
 	mockCluster.On("NewWithWait", mock.Anything).Return(cluster, nil).Once()
 	mockPackager := &MockPackager{}
-	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil).Once()
+	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil).Twice()
 	mockPackageComponentFilter := &MockPackageComponentFilter{}
 
 	packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, mockCluster).(*PackageResource)
@@ -1641,20 +1909,20 @@ func TestPackageResource_CreateDuplicatePackageDoesNotAdoptState(t *testing.T) {
 	mockPackager.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
 }
 
-func TestPackageResource_Upsert_OptionalComponentInstallation(t *testing.T) {
+func TestPackageResource_Deploy_OptionalComponentInstallation(t *testing.T) {
 	tests := []struct {
-		name                                      string
-		componentNames                            []string
-		expectedCallToDeploy                      bool
-		expectedOptionalComponentsForDeployFilter []string
-		expectedErrorContains                     []string
+		name                  string
+		componentNames        []string
+		expectedCallToDeploy  bool
+		expectedDeployedNames []string
+		expectedErrorContains []string
 	}{
 		{
-			name:                 "package without components deploys required components only",
-			componentNames:       []string{},
-			expectedCallToDeploy: true,
-			expectedOptionalComponentsForDeployFilter: []string{},
-			expectedErrorContains:                     []string{},
+			name:                  "package without components deploys required components only",
+			componentNames:        []string{},
+			expectedCallToDeploy:  true,
+			expectedDeployedNames: []string{"test-required-component-0", "test-required-component-1"},
+			expectedErrorContains: []string{},
 		},
 		{
 			name: "package with only required components deploys required components only",
@@ -1662,9 +1930,9 @@ func TestPackageResource_Upsert_OptionalComponentInstallation(t *testing.T) {
 				"test-required-component-0",
 				"test-required-component-1",
 			},
-			expectedCallToDeploy:                      true,
-			expectedOptionalComponentsForDeployFilter: []string{},
-			expectedErrorContains:                     []string{},
+			expectedCallToDeploy:  true,
+			expectedDeployedNames: []string{"test-required-component-0", "test-required-component-1"},
+			expectedErrorContains: []string{},
 		},
 		{
 			name: "package with only optional components deploys each optional component",
@@ -1672,9 +1940,13 @@ func TestPackageResource_Upsert_OptionalComponentInstallation(t *testing.T) {
 				"test-optional-default-component-0",
 				"test-optional-non-default-component-0",
 			},
-			expectedCallToDeploy:                      true,
-			expectedOptionalComponentsForDeployFilter: []string{"test-optional-default-component-0", "test-optional-non-default-component-0"},
-			expectedErrorContains:                     []string{},
+			expectedCallToDeploy: true,
+			expectedDeployedNames: []string{
+				"test-required-component-0", "test-required-component-1",
+				"test-optional-default-component-0", "test-optional-default-component-1",
+				"test-optional-non-default-component-0",
+			},
+			expectedErrorContains: []string{},
 		},
 		{
 			name: "package with required and optional components deploys each optional component",
@@ -1685,8 +1957,9 @@ func TestPackageResource_Upsert_OptionalComponentInstallation(t *testing.T) {
 				"test-optional-non-default-component-0",
 			},
 			expectedCallToDeploy: true,
-			expectedOptionalComponentsForDeployFilter: []string{
-				"test-optional-default-component-0",
+			expectedDeployedNames: []string{
+				"test-required-component-0", "test-required-component-1",
+				"test-optional-default-component-0", "test-optional-default-component-1",
 				"test-optional-non-default-component-0",
 			},
 			expectedErrorContains: []string{},
@@ -1697,8 +1970,8 @@ func TestPackageResource_Upsert_OptionalComponentInstallation(t *testing.T) {
 				"test-unknown-component-0",
 				"test-unknown-component-1",
 			},
-			expectedCallToDeploy:                      false,
-			expectedOptionalComponentsForDeployFilter: []string{},
+			expectedCallToDeploy:  false,
+			expectedDeployedNames: []string{},
 			expectedErrorContains: []string{
 				"unknown package component test-unknown-component-0",
 				"unknown package component test-unknown-component-1",
@@ -1709,70 +1982,57 @@ func TestPackageResource_Upsert_OptionalComponentInstallation(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			mockPackager := &MockPackager{}
-			mockPackageComponentFilter := &MockPackageComponentFilter{}
-
-			validLoadPackageResult := newValidLoadPackageResult()
-			mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(
-				validLoadPackageResult.Layout,
-				validLoadPackageResult.Error,
-			)
+			validLoadPackageResult := newValidLoadPackageResult(t)
+			var deployedNames []string
 			if tc.expectedCallToDeploy {
-				mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, nil)
-				mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
+				mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).
+					Run(func(args mock.Arguments) {
+						for _, component := range args.Get(1).(*layout.PackageLayout).Definition().Components {
+							deployedNames = append(deployedNames, component.Name)
+						}
+					}).Return(packager.DeployResult{}, nil)
 			}
 
-			packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, nil).(*PackageResource)
+			packageResource := NewPackageResource(nil, mockPackager, nil, nil).(*PackageResource)
 			componentModels := NewComponentModelsFromNames(tc.componentNames)
 			testModel := NewTestPackageResourceModel(
 				WithComponents(componentModels),
 			)
-			expectErrors := len(tc.expectedErrorContains) > 0
+			_, err := packageResource.upsertVerifiedPackage(testCtx(t), testModel, validLoadPackageResult.Layout)
 
-			_, err := packageResource.upsert(testCtx(t), testModel)
-
-			if expectErrors {
-				assert.NotNil(t, err, "Expected error, got none")
+			if len(tc.expectedErrorContains) > 0 {
+				require.Error(t, err)
 				for _, expectedErrorMsg := range tc.expectedErrorContains {
 					assert.Contains(t, err.Error(), expectedErrorMsg, "Expected error to contain %q, but got: %v", expectedErrorMsg, err.Error())
 				}
 			} else {
-				assert.Nil(t, err, "Expected no error, got %v", err)
+				require.NoError(t, err)
 			}
 			mockPackager.AssertExpectations(t)
-			mockPackageComponentFilter.AssertExpectations(t)
-
-			// Check that ForDeploy was called with expected optional components
-			var actualOptionalComponents []string
-			for _, call := range mockPackageComponentFilter.Calls {
-				if call.Method == "ForDeploy" && len(call.Arguments) > 0 {
-					actualOptionalComponents = call.Arguments[0].([]string)
-				}
-			}
-			assert.ElementsMatch(t, tc.expectedOptionalComponentsForDeployFilter, actualOptionalComponents,
-				fmt.Sprintf("Optional components selected for deploy do not match: expected: %v, actual: %v", tc.expectedOptionalComponentsForDeployFilter, actualOptionalComponents))
+			assert.ElementsMatch(t, tc.expectedDeployedNames, deployedNames)
 		})
 	}
 }
 
 func TestGetComponentBlockOptionalComponentsForDeploy_ReturnsDecodeError(t *testing.T) {
-	_, err := getComponentBlockOptionalComponentsForDeploy(context.Background(), malformedComponentSet(), []v1alpha1.ZarfComponent{})
+	_, err := getComponentBlockOptionalComponentsForDeploy(context.Background(), malformedComponentSet(), []zarfAPI.Component{})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to read component blocks")
 }
 
-func TestPackageResource_Upsert_ComponentOverrides(t *testing.T) {
+func TestPackageResource_Deploy_ComponentOverrides(t *testing.T) {
 	tests := []struct {
 		name                    string
 		components              []ComponentModel
-		expectedValuesOverrides map[string]map[string]map[string]any
+		expectedValuesOverrides zarfPackager.ValuesOverrides
 		expectedCallToDeploy    bool
 		expectedErrorContains   string
 	}{
 		{
 			name:                    "package without component overrides deploys with empty values overrides map",
 			components:              []ComponentModel{},
-			expectedValuesOverrides: map[string]map[string]map[string]any{},
+			expectedValuesOverrides: zarfPackager.ValuesOverrides{},
 			expectedCallToDeploy:    true,
 			expectedErrorContains:   "",
 		},
@@ -1795,7 +2055,7 @@ func TestPackageResource_Upsert_ComponentOverrides(t *testing.T) {
 					}),
 				),
 			},
-			expectedValuesOverrides: map[string]map[string]map[string]any{
+			expectedValuesOverrides: zarfPackager.ValuesOverrides{
 				"test-required-component-0": {
 					"chart1": {
 						"replicaCount": 3,
@@ -1828,7 +2088,7 @@ func TestPackageResource_Upsert_ComponentOverrides(t *testing.T) {
 					}),
 				),
 			},
-			expectedValuesOverrides: map[string]map[string]map[string]any{
+			expectedValuesOverrides: zarfPackager.ValuesOverrides{
 				"test-optional-default-component-0": {
 					"chart1": {
 						"replicaCount": 3,
@@ -1889,7 +2149,7 @@ func TestPackageResource_Upsert_ComponentOverrides(t *testing.T) {
 					}),
 				),
 			},
-			expectedValuesOverrides: map[string]map[string]map[string]any{
+			expectedValuesOverrides: zarfPackager.ValuesOverrides{
 				"test-required-component-0": {
 					"chart1": {
 						"replicaCount": 3,
@@ -1927,12 +2187,7 @@ func TestPackageResource_Upsert_ComponentOverrides(t *testing.T) {
 			mockPackager := &MockPackager{}
 			mockPackageComponentFilter := &MockPackageComponentFilter{}
 
-			validLoadPackageResult := newValidLoadPackageResult()
-			mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(
-				validLoadPackageResult.Layout,
-				validLoadPackageResult.Error,
-			)
-
+			validLoadPackageResult := newValidLoadPackageResult(t)
 			if tc.expectedCallToDeploy {
 				mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, nil)
 				mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
@@ -1943,7 +2198,7 @@ func TestPackageResource_Upsert_ComponentOverrides(t *testing.T) {
 				WithComponents(tc.components),
 			)
 
-			_, err := packageResource.upsert(testCtx(t), testModel)
+			_, err := packageResource.upsertVerifiedPackage(testCtx(t), testModel, validLoadPackageResult.Layout)
 
 			if tc.expectedErrorContains != "" {
 				assert.NotNil(t, err, "Expected error, got none")
@@ -1957,7 +2212,7 @@ func TestPackageResource_Upsert_ComponentOverrides(t *testing.T) {
 
 			// Verify that Deploy was called with the expected ValuesOverridesMap
 			if tc.expectedCallToDeploy {
-				var actualValuesOverrides map[string]map[string]map[string]any
+				var actualValuesOverrides zarfPackager.ValuesOverrides
 				for _, call := range mockPackager.Calls {
 					if call.Method == "Deploy" && len(call.Arguments) >= 3 {
 						deployOpts := call.Arguments[2].(zarfPackager.DeployOptions)
@@ -1971,21 +2226,16 @@ func TestPackageResource_Upsert_ComponentOverrides(t *testing.T) {
 	}
 }
 
-func TestPackageResource_Upsert_ComponentOverrides_ReturnsDecodeError(t *testing.T) {
+func TestPackageResource_Deploy_ComponentOverrides_ReturnsDecodeError(t *testing.T) {
 	mockPackager := &MockPackager{}
 	mockPackageComponentFilter := &MockPackageComponentFilter{}
 
-	validLoadPackageResult := newValidLoadPackageResult()
-	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(
-		validLoadPackageResult.Layout,
-		validLoadPackageResult.Error,
-	)
-
+	validLoadPackageResult := newValidLoadPackageResult(t)
 	packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, nil).(*PackageResource)
 	testModel := NewTestPackageResourceModel(WithOptionalComponents([]string{}))
 	testModel.Components = malformedComponentSet()
 
-	_, err := packageResource.upsert(testCtx(t), testModel)
+	_, err := packageResource.upsertVerifiedPackage(testCtx(t), testModel, validLoadPackageResult.Layout)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to read component blocks")
@@ -1993,7 +2243,7 @@ func TestPackageResource_Upsert_ComponentOverrides_ReturnsDecodeError(t *testing
 	mockPackageComponentFilter.AssertExpectations(t)
 }
 
-func TestPackageResource_Upsert_Values(t *testing.T) {
+func TestPackageResource_Deploy_Values(t *testing.T) {
 	tests := []struct {
 		name             string
 		values           types.Dynamic
@@ -2109,12 +2359,7 @@ func TestPackageResource_Upsert_Values(t *testing.T) {
 			mockPackager := &MockPackager{}
 			mockPackageComponentFilter := &MockPackageComponentFilter{}
 
-			validLoadPackageResult := newValidLoadPackageResult()
-			mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(
-				validLoadPackageResult.Layout,
-				validLoadPackageResult.Error,
-			)
-
+			validLoadPackageResult := newValidLoadPackageResult(t)
 			if tc.expectedErrorMsg == "" {
 				mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, nil)
 			}
@@ -2126,7 +2371,7 @@ func TestPackageResource_Upsert_Values(t *testing.T) {
 				WithSensitiveValues(tc.sensitiveValues),
 			)
 
-			_, err := packageResource.upsert(testCtx(t), testModel)
+			_, err := packageResource.upsertVerifiedPackage(testCtx(t), testModel, validLoadPackageResult.Layout)
 
 			if tc.expectedErrorMsg != "" {
 				assert.Error(t, err)
@@ -2150,7 +2395,7 @@ func TestPackageResource_Upsert_Values(t *testing.T) {
 	}
 }
 
-func TestPackageResource_Upsert_SourceAttribute(t *testing.T) {
+func TestPackageResource_Create_SourceAttribute(t *testing.T) {
 	tests := []struct {
 		name                      string
 		source                    string
@@ -2299,8 +2544,8 @@ func TestPackageResource_Upsert_SourceAttribute(t *testing.T) {
 
 			if tc.expectedCallToLoadPackage {
 				mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(
-					newValidLoadPackageResult().Layout,
-					newValidLoadPackageResult().Error,
+					newValidLoadPackageResult(t).Layout,
+					newValidLoadPackageResult(t).Error,
 				)
 			}
 
@@ -2309,11 +2554,15 @@ func TestPackageResource_Upsert_SourceAttribute(t *testing.T) {
 				mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
 			}
 
-			packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, nil).(*PackageResource)
+			cluster := &MockCluster{}
+			if tc.expectedCallToDeploy {
+				cluster.On("NewWithWait", mock.Anything).Return(newFakeCluster(), nil).Once()
+			}
+			packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, cluster).(*PackageResource)
 			testModel := NewTestPackageResourceModel(WithSource(tc.source))
 			expectErrors := len(tc.expectedErrorContains) > 0
 
-			_, err := packageResource.upsert(testCtx(t), testModel)
+			_, err := packageResource.deployAsNew(testCtx(t), testModel)
 
 			if expectErrors {
 				assert.NotNil(t, err, "Expected error, got none")
@@ -2335,7 +2584,7 @@ func TestPackageResource_Upsert_SourceAttribute(t *testing.T) {
 func TestPackageResource_LoadPackageLayoutPinsOCIToPlannedDigest(t *testing.T) {
 	const mutableSource = "oci://registry.example.com/team/package:dev"
 	const immutableSource = "oci://registry.example.com/team/package@" + testDigestA
-	pkgLayout := newValidLoadPackageResult().Layout
+	pkgLayout := newValidLoadPackageResult(t).Layout
 	pkgLayout.SetRegistryDigest(testDigestA)
 	mockPackager := &MockPackager{}
 	mockPackager.On("LoadPackage", mock.Anything, immutableSource, mock.MatchedBy(func(opts zarfPackager.LoadOptions) bool {
@@ -2355,7 +2604,7 @@ func TestPackageResource_LoadPackageLayoutPinsOCIToPlannedDigest(t *testing.T) {
 
 func TestPackageResource_LoadPackageLayoutDefersDigestWhenPlanValidationDisabled(t *testing.T) {
 	const mutableSource = "oci://registry.example.com/team/package:dev"
-	pkgLayout := newValidLoadPackageResult().Layout
+	pkgLayout := newValidLoadPackageResult(t).Layout
 	pkgLayout.SetRegistryDigest(testDigestB)
 	mockPackager := &MockPackager{}
 	mockPackager.On("LoadPackage", mock.Anything, mutableSource, mock.Anything).Return(pkgLayout, nil).Once()
@@ -2371,17 +2620,17 @@ func TestPackageResource_LoadPackageLayoutDefersDigestWhenPlanValidationDisabled
 	mockPackager.AssertExpectations(t)
 }
 
-func TestPackageResource_UpsertRejectsSourceChangedAfterPlanBeforeDeploy(t *testing.T) {
+func TestPackageResource_CreateRejectsSourceChangedAfterPlanBeforeDeploy(t *testing.T) {
 	tempDir := t.TempDir()
 	packagePath := filepath.Join(tempDir, "zarf-package-test.tar.zst")
 	require.NoError(t, os.WriteFile(packagePath, []byte("changed package"), 0o600))
-	pkgLayout := newValidLoadPackageResult().Layout
+	pkgLayout := newValidLoadPackageResult(t).Layout
 	pkgLayout.SetRegistryDigest(testDigestB)
 	mockPackager := &MockPackager{}
 	mockPackager.On("LoadPackage", mock.Anything, packagePath, mock.Anything).Return(pkgLayout, nil).Once()
 	r := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: true}, mockPackager, nil, nil).(*PackageResource)
 
-	_, err := r.upsert(context.Background(), NewTestPackageResourceModel(
+	_, err := r.deployAsNew(testCtx(t), NewTestPackageResourceModel(
 		WithSource(packagePath),
 		WithSourceDigest(testDigestA),
 	))
@@ -2532,23 +2781,11 @@ func TestPackageResource_validateUniqueVarNames(t *testing.T) {
 	}
 }
 
-func TestPackageResource_Upsert_NamespaceOverride(t *testing.T) {
-	packageLayout := layout.PackageLayout{
-		PackageDefinition: zarfAPI.NewPackageDefinitionFromV1alpha1(v1alpha1.ZarfPackage{
-			Metadata: v1alpha1.ZarfMetadata{
-				Name:        "test-package",
-				Description: "Test package",
-				Version:     "0.0.1",
-			},
-			Components: []v1alpha1.ZarfComponent{
-				{
-					Name:     "test-required-component-0",
-					Required: helpers.BoolPtr(true),
-					Default:  false,
-				},
-			},
-		}),
-	}
+func TestPackageResource_Deploy_NamespaceOverride(t *testing.T) {
+	packageLayout := *newTestPackageLayout(t, zarfAPI.Package{
+		Metadata:   zarfAPI.PackageMetadata{Name: "test-package", Description: "Test package", Version: "0.0.1"},
+		Components: []zarfAPI.Component{{Name: "test-required-component-0", Optional: false}},
+	})
 
 	tests := []struct {
 		name                      string
@@ -2571,17 +2808,13 @@ func TestPackageResource_Upsert_NamespaceOverride(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mockPackager := &MockPackager{}
 			mockPackageComponentFilter := &MockPackageComponentFilter{}
-			mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(
-				&packageLayout,
-				nil,
-			)
 			mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, nil)
 			mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
 
 			packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, nil).(*PackageResource)
 			testModel := NewTestPackageResourceModel(WithNamespace(tc.namespace))
 
-			_, err := packageResource.upsert(testCtx(t), testModel)
+			_, err := packageResource.upsertVerifiedPackage(testCtx(t), testModel, &packageLayout)
 			assert.NoError(t, err)
 
 			// Check that Deploy was called and the variables map was provided with the correct values
@@ -2602,13 +2835,18 @@ func TestPackageResource_RunPackagePlanChecks_SignatureVerification(t *testing.T
 		modelOpts         []PackageResourceModelDataOption
 		loadPackageError  error
 		packageSigned     bool
+		verifySignature   packageSignatureVerifier
 		expectLoadErr     bool
 		expectSigErr      bool
 		expectLoadPackage bool
 	}{
 		{
-			name:              "verify=true with load success passes",
-			modelOpts:         []PackageResourceModelDataOption{WithPublicKey("some-key")},
+			name:          "verify=true with load success passes",
+			modelOpts:     []PackageResourceModelDataOption{WithPublicKey("some-key")},
+			packageSigned: true,
+			verifySignature: func(context.Context, *layout.PackageLayout, zarfSigning.VerifyBlobOptions) error {
+				return nil
+			},
 			loadPackageError:  nil,
 			expectLoadErr:     false,
 			expectSigErr:      false,
@@ -2652,8 +2890,16 @@ func TestPackageResource_RunPackagePlanChecks_SignatureVerification(t *testing.T
 			expectLoadPackage: false,
 		},
 		{
-			name: "unknown source skips verification",
+			name: "unknown public key defers verification until apply",
 			modelOpts: []PackageResourceModelDataOption{func(m *PackageResourceModel) {
+				sig := newTestSigVerification(true, "", nil)
+				sig.PublicKey = types.StringUnknown()
+				withSigVerification(sig)(m)
+			}},
+		},
+		{
+			name: "unknown source skips verification",
+			modelOpts: []PackageResourceModelDataOption{WithSignatureVerificationEnabled(true), func(m *PackageResourceModel) {
 				m.Source = types.StringUnknown()
 			}},
 			loadPackageError:  fmt.Errorf("should not be called"),
@@ -2668,9 +2914,9 @@ func TestPackageResource_RunPackagePlanChecks_SignatureVerification(t *testing.T
 			mockPackager := &MockPackager{}
 			if tc.expectLoadPackage {
 				if tc.loadPackageError == nil {
-					result := newValidLoadPackageResult()
+					result := newValidLoadPackageResult(t)
 					if tc.packageSigned {
-						result.Layout.PackageDefinition.SetBuildSigned(true)
+						result.Layout = markTestPackageSigned(t, result.Layout)
 					}
 					mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(result.Layout, result.Error)
 				} else {
@@ -2680,6 +2926,7 @@ func TestPackageResource_RunPackagePlanChecks_SignatureVerification(t *testing.T
 			}
 
 			packageResource := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: true}, mockPackager, nil, nil).(*PackageResource)
+			packageResource.verifyPackageSignatureFunc = tc.verifySignature
 			model := NewTestPackageResourceModel(tc.modelOpts...)
 			result := packageResource.runPackagePlanChecks(context.Background(), model)
 
@@ -2707,6 +2954,7 @@ func TestPackageResource_RunPackagePlanChecks_ErrorRouting(t *testing.T) {
 		name             string
 		modelOpts        []PackageResourceModelDataOption
 		loadPackageError error
+		verifySignature  packageSignatureVerifier
 		expectLoadErr    bool
 		expectSigErr     bool
 		expectOptErr     bool
@@ -2735,6 +2983,9 @@ func TestPackageResource_RunPackagePlanChecks_ErrorRouting(t *testing.T) {
 		},
 		{
 			name: "invalid optional_components routes to optErr not sigErr",
+			verifySignature: func(context.Context, *layout.PackageLayout, zarfSigning.VerifyBlobOptions) error {
+				return nil
+			},
 			modelOpts: []PackageResourceModelDataOption{
 				WithPublicKey("some-key"),
 				WithOptionalComponents([]string{"nonexistent-component"}),
@@ -2750,7 +3001,10 @@ func TestPackageResource_RunPackagePlanChecks_ErrorRouting(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mockPackager := &MockPackager{}
 			if tc.loadPackageError == nil {
-				result := newValidLoadPackageResult()
+				result := newValidLoadPackageResult(t)
+				if tc.verifySignature != nil {
+					result.Layout = markTestPackageSigned(t, result.Layout)
+				}
 				mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(result.Layout, result.Error)
 			} else {
 				result := newErrorLoadPackageResult(tc.loadPackageError)
@@ -2758,6 +3012,7 @@ func TestPackageResource_RunPackagePlanChecks_ErrorRouting(t *testing.T) {
 			}
 
 			packageResource := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: true}, mockPackager, nil, nil).(*PackageResource)
+			packageResource.verifyPackageSignatureFunc = tc.verifySignature
 			model := NewTestPackageResourceModel(tc.modelOpts...)
 			result := packageResource.runPackagePlanChecks(context.Background(), model)
 
@@ -2787,10 +3042,36 @@ func TestPackageResource_RunPackagePlanChecks_ErrorRouting(t *testing.T) {
 				}
 			}
 			require.True(t, foundLoadPackageCall, "LoadPackage was not called")
-			assert.Equal(t, []zarfZoci.LayerType{zarfZoci.MetadataLayers}, loadOpts.LayerTypes,
+			assert.Equal(t, &zarfZoci.LayerSelection{}, loadOpts.LayerSelection,
 				"inspection load must request metadata layers only")
 		})
 	}
+}
+
+func TestPackageResource_RunPackagePlanChecks_ReusesOneLoadForCanonicalAndExistingChecks(t *testing.T) {
+	packageLayout := newValidLoadPackageResult(t).Layout
+	packager := &MockPackager{}
+	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil).Once()
+	cluster := &MockCluster{}
+	packageResource := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: true}, packager, nil, cluster).(*PackageResource)
+	model := NewTestPackageResourceModel(
+		WithOptionalComponents([]string{"test-optional-non-default-component-0"}),
+		WithValues(types.DynamicValue(types.ObjectValueMust(
+			map[string]attr.Type{"example": types.StringType},
+			map[string]attr.Value{"example": types.StringValue("value")},
+		))),
+	)
+	identity := &deployedPackageIdentity{ID: "test-package", Name: "test-package"}
+
+	result := packageResource.runPackagePlanChecks(context.Background(), model, identity)
+
+	assert.NoError(t, result.LoadErr)
+	assert.NoError(t, result.SigErr)
+	assert.NoError(t, result.OptComponentsErr)
+	assert.NoError(t, result.ValuesErr)
+	assert.NoError(t, result.CanonicalNameErr)
+	packager.AssertExpectations(t)
+	cluster.AssertNotCalled(t, "NewWithWait", mock.Anything)
 }
 
 func TestNormalizeOptionalComponentsPlan(t *testing.T) {
@@ -2882,7 +3163,7 @@ func TestComponentBlocksMayBePresent(t *testing.T) {
 
 func TestPackageResource_LoadPackageLayoutFromSource_LoadsPackageMetadataOnly(t *testing.T) {
 	mockPackager := &MockPackager{}
-	validLoadPackageResult := newValidLoadPackageResult()
+	validLoadPackageResult := newValidLoadPackageResult(t)
 	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(
 		validLoadPackageResult.Layout,
 		validLoadPackageResult.Error,
@@ -2907,13 +3188,37 @@ func TestPackageResource_VerifyPackageSignature_SkipsWhenVerificationDisabled(t 
 		return nil
 	}
 	model := NewTestPackageResourceModel(WithSignatureVerificationEnabled(false))
-	pkgLayout := &layout.PackageLayout{
-		PackageDefinition: zarfAPI.NewPackageDefinitionFromV1alpha1(v1alpha1.ZarfPackage{Build: v1alpha1.ZarfBuildData{Signed: helpers.BoolPtr(true)}}),
-	}
+	pkgLayout := newTestPackageLayout(t, zarfAPI.Package{Build: zarfAPI.BuildData{Signed: helpers.BoolPtr(true)}})
 
 	err := packageResource.verifyPackageSignature(context.Background(), model, pkgLayout)
 
 	assert.NoError(t, err)
+}
+
+func TestPackageResource_VerifyPackageSignature_RequiresVerificationMaterial(t *testing.T) {
+	for _, signed := range []bool{false, true} {
+		pkgLayout := newTestPackageLayout(t, zarfAPI.Package{Build: zarfAPI.BuildData{Signed: helpers.BoolPtr(signed)}})
+		resource := NewPackageResource(nil, nil, nil, nil).(*PackageResource)
+		err := resource.verifyPackageSignature(context.Background(), NewTestPackageResourceModel(WithSignatureVerificationEnabled(true)), pkgLayout)
+		require.ErrorContains(t, err, "requires `public_key` or `keyless`")
+	}
+}
+
+func TestPackageResource_VerifyPackageSignature_RejectsUnsignedWithVerificationMaterial(t *testing.T) {
+	for name, verification := range map[string]PackageResourceModelDataOption{
+		"public key": WithPublicKey("test-public-key"),
+		"keyless":    WithKeylessVerification("test@example.com", "https://token.actions.githubusercontent.com"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			resource := NewPackageResource(nil, nil, nil, nil).(*PackageResource)
+			pkgLayout := newTestPackageLayout(t, zarfAPI.Package{})
+			model := NewTestPackageResourceModel(verification)
+
+			err := resource.verifyPackageSignature(context.Background(), model, pkgLayout)
+
+			require.ErrorContains(t, err, "package is unsigned but signature verification material is configured")
+		})
+	}
 }
 
 func TestPackageResource_VerifyPackageSignature_CallsVerifierWithPublicKey(t *testing.T) {
@@ -2928,9 +3233,7 @@ func TestPackageResource_VerifyPackageSignature_CallsVerifierWithPublicKey(t *te
 		return nil
 	}
 	model := NewTestPackageResourceModel(WithPublicKey("test-public-key"))
-	pkgLayout := &layout.PackageLayout{
-		PackageDefinition: zarfAPI.NewPackageDefinitionFromV1alpha1(v1alpha1.ZarfPackage{Build: v1alpha1.ZarfBuildData{Signed: helpers.BoolPtr(true)}}),
-	}
+	pkgLayout := newTestPackageLayout(t, zarfAPI.Package{Build: zarfAPI.BuildData{Signed: helpers.BoolPtr(true)}})
 
 	err := packageResource.verifyPackageSignature(context.Background(), model, pkgLayout)
 
@@ -2949,9 +3252,7 @@ func TestPackageResource_VerifyPackageSignature_CallsVerifierWithKeylessOptions(
 		return nil
 	}
 	model := NewTestPackageResourceModel(WithKeylessVerification("test@example.com", "https://token.actions.githubusercontent.com"))
-	pkgLayout := &layout.PackageLayout{
-		PackageDefinition: zarfAPI.NewPackageDefinitionFromV1alpha1(v1alpha1.ZarfPackage{Build: v1alpha1.ZarfBuildData{Signed: helpers.BoolPtr(true)}}),
-	}
+	pkgLayout := newTestPackageLayout(t, zarfAPI.Package{Build: zarfAPI.BuildData{Signed: helpers.BoolPtr(true)}})
 
 	err := packageResource.verifyPackageSignature(context.Background(), model, pkgLayout)
 
@@ -2961,31 +3262,33 @@ func TestPackageResource_VerifyPackageSignature_CallsVerifierWithKeylessOptions(
 	assert.Equal(t, "https://token.actions.githubusercontent.com", capturedOptions.CertVerify.CertOidcIssuer)
 }
 
-func TestPackageResource_Upsert_SkipsSignatureVerificationWhenDisabled(t *testing.T) {
+func TestPackageResource_Create_SkipsSignatureVerificationWhenDisabled(t *testing.T) {
 	mockPackager := &MockPackager{}
 	mockPackageComponentFilter := &MockPackageComponentFilter{}
-	validLoadPackageResult := newValidLoadPackageResult()
-	validLoadPackageResult.Layout.PackageDefinition.SetBuildSigned(true)
+	validLoadPackageResult := newValidLoadPackageResult(t)
+	validLoadPackageResult.Layout = markTestPackageSigned(t, validLoadPackageResult.Layout)
 	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(
 		validLoadPackageResult.Layout,
 		validLoadPackageResult.Error,
 	)
 	mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, nil)
 	mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
-	packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, nil).(*PackageResource)
+	cluster := &MockCluster{}
+	cluster.On("NewWithWait", mock.Anything).Return(newFakeCluster(), nil).Once()
+	packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, cluster).(*PackageResource)
 	model := NewTestPackageResourceModel(WithSignatureVerificationEnabled(false))
 
-	_, err := packageResource.upsert(testCtx(t), model)
+	_, err := packageResource.deployAsNew(testCtx(t), model)
 
 	assert.NoError(t, err)
 	mockPackageComponentFilter.AssertExpectations(t)
 	mockPackager.AssertCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
 }
 
-func TestPackageResource_Upsert_DoesNotDeployWhenSignatureVerificationFails(t *testing.T) {
+func TestPackageResource_Create_DoesNotDeployWhenSignatureVerificationFails(t *testing.T) {
 	mockPackager := &MockPackager{}
-	validLoadPackageResult := newValidLoadPackageResult()
-	validLoadPackageResult.Layout.PackageDefinition.SetBuildSigned(true)
+	validLoadPackageResult := newValidLoadPackageResult(t)
+	validLoadPackageResult.Layout = markTestPackageSigned(t, validLoadPackageResult.Layout)
 	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(
 		validLoadPackageResult.Layout,
 		validLoadPackageResult.Error,
@@ -2995,32 +3298,34 @@ func TestPackageResource_Upsert_DoesNotDeployWhenSignatureVerificationFails(t *t
 		return errors.New("signature verification failed")
 	}
 
-	_, err := packageResource.upsert(testCtx(t), NewTestPackageResourceModel())
+	_, err := packageResource.deployAsNew(testCtx(t), NewTestPackageResourceModel(WithPublicKey("test-public-key")))
 
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "signature verification failed")
 	mockPackager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
 }
 
-func TestPackageResource_Upsert_DeploysWhenSignatureVerificationSucceeds(t *testing.T) {
+func TestPackageResource_Create_DeploysWhenSignatureVerificationSucceeds(t *testing.T) {
 	mockPackager := &MockPackager{}
 	mockPackageComponentFilter := &MockPackageComponentFilter{}
-	validLoadPackageResult := newValidLoadPackageResult()
-	validLoadPackageResult.Layout.PackageDefinition.SetBuildSigned(true)
+	validLoadPackageResult := newValidLoadPackageResult(t)
+	validLoadPackageResult.Layout = markTestPackageSigned(t, validLoadPackageResult.Layout)
 	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(
 		validLoadPackageResult.Layout,
 		validLoadPackageResult.Error,
 	)
 	mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, nil)
 	mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
-	packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, nil).(*PackageResource)
+	cluster := &MockCluster{}
+	cluster.On("NewWithWait", mock.Anything).Return(newFakeCluster(), nil).Once()
+	packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, cluster).(*PackageResource)
 	var called bool
 	packageResource.verifyPackageSignatureFunc = func(context.Context, *layout.PackageLayout, zarfSigning.VerifyBlobOptions) error {
 		called = true
 		return nil
 	}
 
-	_, err := packageResource.upsert(testCtx(t), NewTestPackageResourceModel())
+	_, err := packageResource.deployAsNew(testCtx(t), NewTestPackageResourceModel(WithPublicKey("test-public-key")))
 
 	assert.NoError(t, err)
 	assert.True(t, called)
@@ -3028,8 +3333,7 @@ func TestPackageResource_Upsert_DeploysWhenSignatureVerificationSucceeds(t *test
 	mockPackager.AssertCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
 }
 
-// Unit tests for upsert method architecture attribute
-func TestPackageResource_Upsert_Architecture(t *testing.T) {
+func TestPackageResource_Create_Architecture(t *testing.T) {
 	tests := []struct {
 		name                 string
 		modelArchitecture    string // Architecture set in the model (empty string means not set)
@@ -3061,7 +3365,7 @@ func TestPackageResource_Upsert_Architecture(t *testing.T) {
 			mockPackager := &MockPackager{}
 			mockPackageComponentFilter := &MockPackageComponentFilter{}
 
-			validLoadPackageResult := newValidLoadPackageResult()
+			validLoadPackageResult := newValidLoadPackageResult(t)
 			mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(
 				validLoadPackageResult.Layout,
 				validLoadPackageResult.Error,
@@ -3072,7 +3376,9 @@ func TestPackageResource_Upsert_Architecture(t *testing.T) {
 			providerConfig := &udsProviderConfig{
 				DefaultArchitecture: tc.providerArchitecture,
 			}
-			packageResource := NewPackageResource(providerConfig, mockPackager, mockPackageComponentFilter, nil).(*PackageResource)
+			cluster := &MockCluster{}
+			cluster.On("NewWithWait", mock.Anything).Return(newFakeCluster(), nil).Once()
+			packageResource := NewPackageResource(providerConfig, mockPackager, mockPackageComponentFilter, cluster).(*PackageResource)
 
 			var testModel PackageResourceModel
 			if tc.modelArchitecture != "" {
@@ -3083,7 +3389,7 @@ func TestPackageResource_Upsert_Architecture(t *testing.T) {
 				testModel.Architecture = types.StringNull()
 			}
 
-			_, err := packageResource.upsert(testCtx(t), testModel)
+			_, err := packageResource.deployAsNew(testCtx(t), testModel)
 			assert.NoError(t, err)
 
 			// Find the LoadOptions from the LoadPackage call
@@ -3106,23 +3412,11 @@ func TestPackageResource_Upsert_Architecture(t *testing.T) {
 	}
 }
 
-func TestPackageResource_Upsert_ConnectStrings(t *testing.T) {
-	packageLayout := layout.PackageLayout{
-		PackageDefinition: zarfAPI.NewPackageDefinitionFromV1alpha1(v1alpha1.ZarfPackage{
-			Metadata: v1alpha1.ZarfMetadata{
-				Name:        "test-package",
-				Description: "Test package",
-				Version:     "0.0.1",
-			},
-			Components: []v1alpha1.ZarfComponent{
-				{
-					Name:     "test-component",
-					Required: helpers.BoolPtr(true),
-					Default:  false,
-				},
-			},
-		}),
-	}
+func TestPackageResource_Deploy_ConnectStrings(t *testing.T) {
+	packageLayout := *newTestPackageLayout(t, zarfAPI.Package{
+		Metadata:   zarfAPI.PackageMetadata{Name: "test-package", Description: "Test package", Version: "0.0.1"},
+		Components: []zarfAPI.Component{{Name: "test-component", Optional: false}},
+	})
 
 	tests := []struct {
 		name                       string
@@ -3186,11 +3480,6 @@ func TestPackageResource_Upsert_ConnectStrings(t *testing.T) {
 			mockPackager := &MockPackager{}
 			mockPackageComponentFilter := &MockPackageComponentFilter{}
 
-			mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(
-				&packageLayout,
-				nil,
-			)
-
 			deployResult := packager.DeployResult{
 				DeployedComponents: []zarfState.DeployedComponent{
 					{
@@ -3212,7 +3501,7 @@ func TestPackageResource_Upsert_ConnectStrings(t *testing.T) {
 			packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, nil).(*PackageResource)
 			testModel := NewTestPackageResourceModel()
 
-			result, err := packageResource.upsert(testCtx(t), testModel)
+			result, err := packageResource.upsertVerifiedPackage(testCtx(t), testModel, &packageLayout)
 			assert.NoError(t, err)
 			assert.False(t, result.ConnectStrings.IsNull(), "ConnectStrings should not be null")
 
@@ -3242,14 +3531,14 @@ func TestPackageResource_Upsert_ConnectStrings(t *testing.T) {
 	}
 }
 
-func TestPackageResource_Upsert_LogEvents(t *testing.T) {
-	packageLayout := &layout.PackageLayout{PackageDefinition: zarfAPI.NewPackageDefinitionFromV1alpha1(v1alpha1.ZarfPackage{
-		Metadata: v1alpha1.ZarfMetadata{Name: "test-package", Version: "0.0.1"},
-		Components: []v1alpha1.ZarfComponent{
-			{Name: "required", Required: helpers.BoolPtr(true)},
-			{Name: "optional", Required: helpers.BoolPtr(false)},
+func TestPackageResource_Create_LogEvents(t *testing.T) {
+	packageLayout := newTestPackageLayout(t, zarfAPI.Package{
+		Metadata: zarfAPI.PackageMetadata{Name: "test-package", Version: "0.0.1"},
+		Components: []zarfAPI.Component{
+			{Name: "required", Optional: false},
+			{Name: "optional", Optional: true},
 		},
-	})}
+	})
 	packagerMock := &MockPackager{}
 	filterMock := &MockPackageComponentFilter{}
 	packagerMock.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil)
@@ -3312,16 +3601,15 @@ func TestPackageResource_Upsert_LogEvents(t *testing.T) {
 	})
 }
 
-func TestPackageResource_Upsert_DoesNotStartPackageBeforeValidation(t *testing.T) {
+func TestPackageResource_Deploy_DoesNotStartPackageBeforeValidation(t *testing.T) {
 	packagerMock := &MockPackager{}
 	filterMock := &MockPackageComponentFilter{}
-	packagerMock.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(newValidLoadPackageResult().Layout, nil)
 	filterMock.On("ForDeploy", mock.Anything).Return(mock.Anything)
 
 	r := NewPackageResource(&udsProviderConfig{DefaultArchitecture: "arm64"}, packagerMock, filterMock, nil).(*PackageResource)
 	var output bytes.Buffer
 	ctx := tflogtest.RootLogger(context.Background(), &output)
-	_, err := r.upsert(ctx, NewTestPackageResourceModel(WithValues(types.DynamicUnknown())))
+	_, err := r.upsertVerifiedPackage(ctx, NewTestPackageResourceModel(WithValues(types.DynamicUnknown())), newValidLoadPackageResult(t).Layout)
 	require.Error(t, err)
 
 	entries, err := tflogtest.MultilineJSONDecode(&output)
@@ -3333,7 +3621,10 @@ func TestPackageResource_RemoveComponents_LogEvent(t *testing.T) {
 	packagerMock := &MockPackager{}
 	filterMock := &MockPackageComponentFilter{}
 	clusterMock := &MockCluster{}
-	pkg := v1alpha1.ZarfPackage{Components: []v1alpha1.ZarfComponent{{Name: "optional"}}}
+	pkg := zarfAPI.Package{
+		Metadata:   zarfAPI.PackageMetadata{Name: "test-package"},
+		Components: []zarfAPI.Component{{Name: "optional", Optional: true}},
+	}
 	filterMock.On("ForRemove", []string{"optional"}).Return(mock.Anything)
 	clusterMock.On("NewWithWait", mock.Anything).Return((*zarfCluster.Cluster)(nil), nil)
 	packagerMock.On("GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(pkg, nil)
@@ -3345,7 +3636,7 @@ func TestPackageResource_RemoveComponents_LogEvent(t *testing.T) {
 	r := NewPackageResource(&udsProviderConfig{}, packagerMock, filterMock, clusterMock).(*PackageResource)
 	operationCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	t.Cleanup(cancel)
-	err := r.removeComponents(operationCtx, NewTestPackageResourceModel(WithNamespace("demo")), []string{"optional"})
+	err := r.removeComponents(operationCtx, NewTestPackageResourceModel(WithNamespace("demo")), []string{"optional"}, testPackageIdentity("demo"), pkg)
 	require.NoError(t, err)
 
 	entries, err := tflogtest.MultilineJSONDecode(&output)
@@ -3359,8 +3650,10 @@ func TestPackageResource_RemoveComponents_DoesNotLogRequiredComponentAsStarted(t
 	packagerMock := &MockPackager{}
 	filterMock := &MockPackageComponentFilter{}
 	clusterMock := &MockCluster{}
-	required := true
-	pkg := v1alpha1.ZarfPackage{Components: []v1alpha1.ZarfComponent{{Name: "required", Required: &required}}}
+	pkg := zarfAPI.Package{
+		Metadata:   zarfAPI.PackageMetadata{Name: "test-package"},
+		Components: []zarfAPI.Component{{Name: "required", Optional: false}},
+	}
 	filterMock.On("ForRemove", []string{"required"}).Return(mock.Anything)
 	clusterMock.On("NewWithWait", mock.Anything).Return((*zarfCluster.Cluster)(nil), nil)
 	packagerMock.On("GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(pkg, nil)
@@ -3371,7 +3664,7 @@ func TestPackageResource_RemoveComponents_DoesNotLogRequiredComponentAsStarted(t
 	r := NewPackageResource(&udsProviderConfig{}, packagerMock, filterMock, clusterMock).(*PackageResource)
 	operationCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	t.Cleanup(cancel)
-	err := r.removeComponents(operationCtx, NewTestPackageResourceModel(WithNamespace("demo")), []string{"required"})
+	err := r.removeComponents(operationCtx, NewTestPackageResourceModel(WithNamespace("demo")), []string{"required"}, testPackageIdentity("demo"), pkg)
 	require.NoError(t, err)
 
 	entries, err := tflogtest.MultilineJSONDecode(&output)
@@ -3379,6 +3672,60 @@ func TestPackageResource_RemoveComponents_DoesNotLogRequiredComponentAsStarted(t
 	for _, entry := range entries {
 		require.NotEqual(t, "component selected", entry["@message"])
 	}
+}
+
+func TestPackageResource_RemoveComponentsMixedRequestPreservesRequiredComponents(t *testing.T) {
+	pkg := zarfAPI.Package{
+		Metadata: zarfAPI.PackageMetadata{Name: "test-package"},
+		Components: []zarfAPI.Component{
+			{Name: "required", Optional: false},
+			{Name: "optional", Optional: true},
+		},
+	}
+	optionalOnly := pkg
+	optionalOnly.Components = []zarfAPI.Component{pkg.Components[1]}
+
+	filter := &MockPackageComponentFilter{}
+	filter.On("ForRemove", []string{"optional"}).Return(mock.Anything).Once()
+	cluster := &MockCluster{}
+	cluster.On("NewWithWait", mock.Anything).Return((*zarfCluster.Cluster)(nil), nil).Once()
+	packager := &MockPackager{}
+	packager.On("Remove", mock.Anything, optionalOnly, mock.Anything).
+		Run(func(args mock.Arguments) {
+			opts := args.Get(2).(zarfPackager.RemoveOptions)
+			require.Equal(t, zarfValue.Values{"domain": "example.test", "token": "secret"}, opts.Values)
+		}).Return(nil).Once()
+	r := NewPackageResource(nil, packager, filter, cluster).(*PackageResource)
+	plan := NewTestPackageResourceModel(
+		WithValues(testDynamicStringValues(map[string]string{"domain": "example.test"})),
+		WithSensitiveValues(testDynamicStringValues(map[string]string{"token": "secret"})),
+	)
+
+	err := r.removeComponents(testCtx(t), plan, []string{"required", "optional"}, testPackageIdentity(""), pkg)
+
+	require.NoError(t, err)
+	filter.AssertExpectations(t)
+	packager.AssertExpectations(t)
+	cluster.AssertExpectations(t)
+}
+
+func TestPackageResource_RemoveComponentsRejectsUnknownValuesBeforeClusterConnection(t *testing.T) {
+	pkg := zarfAPI.Package{
+		Metadata:   zarfAPI.PackageMetadata{Name: "test-package"},
+		Components: []zarfAPI.Component{{Name: "optional", Optional: true}},
+	}
+	cluster := &MockCluster{}
+	packager := &MockPackager{}
+	filter := &MockPackageComponentFilter{}
+	r := NewPackageResource(nil, packager, filter, cluster).(*PackageResource)
+	plan := NewTestPackageResourceModel(WithValues(types.DynamicUnknown()))
+
+	err := r.removeComponents(testCtx(t), plan, []string{"optional"}, testPackageIdentity(""), pkg)
+
+	require.ErrorContains(t, err, "invalid package values for removal: values must be known")
+	packager.AssertNotCalled(t, "Remove")
+	filter.AssertNotCalled(t, "ForRemove")
+	cluster.AssertNotCalled(t, "NewWithWait")
 }
 
 func TestPackageResource_CreateFailure_LogEventAndDiagnostic(t *testing.T) {
@@ -3414,7 +3761,7 @@ func TestPackageResource_CreateFailure_LogEventAndDiagnostic(t *testing.T) {
 }
 
 func TestPackageResource_CreateDeployFailure_PreservesPackagerDiagnostic(t *testing.T) {
-	packageLayout := newValidLoadPackageResult().Layout
+	packageLayout := newValidLoadPackageResult(t).Layout
 	packagerMock := &MockPackager{}
 	filterMock := &MockPackageComponentFilter{}
 	packagerMock.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil)
@@ -3460,7 +3807,7 @@ Error from server (AlreadyExists): namespaces "already-exists" already exists`))
 }
 
 func TestPackageResource_CreateStateFailure_LogsFailureWithoutCompletion(t *testing.T) {
-	packageLayout := newValidLoadPackageResult().Layout
+	packageLayout := newValidLoadPackageResult(t).Layout
 	packagerMock := &MockPackager{}
 	filterMock := &MockPackageComponentFilter{}
 	packagerMock.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil)
@@ -3640,6 +3987,233 @@ func TestComputePackageID(t *testing.T) {
 	}
 }
 
+func TestValidatePriorStateIdentity(t *testing.T) {
+	consistent := NewTestPackageResourceModel(WithDeployedState(), WithNamespace("team-a"))
+	consistent.ID = types.StringValue("team-a:test-pkg")
+
+	tests := []struct {
+		name     string
+		model    PackageResourceModel
+		complete bool
+		wantErr  bool
+	}{
+		{name: "consistent namespace qualified identity", model: consistent, complete: true},
+		{name: "stale computed name", model: func() PackageResourceModel { m := consistent; m.Name = types.StringValue("old-name"); return m }(), wantErr: true},
+		{name: "stale namespace", model: func() PackageResourceModel { m := consistent; m.Namespace = types.StringValue("other"); return m }(), wantErr: true},
+		{name: "null import ID defers validation", model: func() PackageResourceModel { m := consistent; m.ID = types.StringNull(); return m }()},
+		{name: "incomplete imported state defers validation", model: func() PackageResourceModel { m := consistent; m.Name = types.StringNull(); return m }()},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			identity, complete, err := validatePriorStateIdentity(tc.model)
+			assert.Equal(t, tc.complete, complete)
+			assert.Equal(t, tc.wantErr, err != nil)
+			if tc.complete {
+				assert.Equal(t, "team-a:test-pkg", identity.ID)
+				assert.Equal(t, "team-a", identity.Namespace)
+				assert.Equal(t, "test-pkg", identity.Name)
+			}
+			if tc.wantErr {
+				var stateErr *stateIdentityError
+				assert.ErrorAs(t, err, &stateErr)
+			}
+		})
+	}
+}
+
+func TestLookupVerifiedDeployedPackage(t *testing.T) {
+	canonical := withPackageDefinition(zarfState.DeployedPackage{
+		Name:              "test-pkg",
+		NamespaceOverride: "team-a",
+	}, zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{Name: "test-pkg"}})
+
+	tests := []struct {
+		name       string
+		id         string
+		pkg        zarfState.DeployedPackage
+		present    bool
+		clusterErr error
+		wantErr    bool
+	}{
+		{name: "canonical identity", id: "team-a:test-pkg", pkg: canonical, present: true},
+		{name: "returned name mismatch", id: "team-a:test-pkg", pkg: func() zarfState.DeployedPackage { p := canonical; p.Name = "other"; return p }(), present: true, wantErr: true},
+		{name: "returned namespace mismatch", id: "team-a:test-pkg", pkg: func() zarfState.DeployedPackage { p := canonical; p.NamespaceOverride = "other"; return p }(), present: true, wantErr: true},
+		{name: "returned metadata mismatch", id: "team-a:test-pkg", pkg: withPackageMetadataName(canonical, "other"), present: true, wantErr: true},
+		{name: "not found", id: "team-a:test-pkg"},
+		{name: "malformed ID", id: "a:b:c", wantErr: true},
+		{name: "cluster error", id: "team-a:test-pkg", clusterErr: errors.New("sentinel-cluster-error"), wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clientset := fake.NewSimpleClientset()
+			if tc.present {
+				secret := newPackageStateSecret(t, tc.pkg)
+				// Zarf locates state by the requested identity's Secret name; corrupt
+				// the serialized payload without changing that lookup key.
+				secret.Name = canonical.GetSecretName()
+				_, err := clientset.CoreV1().Secrets(zarfState.ZarfNamespaceName).Create(context.Background(), secret, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+			cluster := &MockCluster{}
+			if tc.clusterErr != nil {
+				cluster.On("NewWithWait", mock.Anything).Return((*zarfCluster.Cluster)(nil), tc.clusterErr).Once()
+			} else {
+				cluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{Clientset: clientset}, nil).Once()
+			}
+			resource := NewPackageResource(nil, nil, nil, cluster).(*PackageResource)
+
+			identity, err := resource.lookupVerifiedDeployedPackage(context.Background(), tc.id)
+			assert.Equal(t, tc.wantErr || !tc.present, err != nil)
+			if err == nil {
+				assert.Equal(t, tc.id, identity.ID)
+				assert.Equal(t, "test-pkg", identity.Name)
+			}
+			if tc.wantErr {
+				var remoteErr *remoteIdentityError
+				require.ErrorAs(t, err, &remoteErr)
+				detail := identityErrorDetail(err)
+				assert.Contains(t, detail, remoteErr.Error())
+				assert.Contains(t, detail, "No package mutation was performed")
+				assert.NotContains(t, detail, "sentinel-cluster-error")
+			}
+			if !tc.present && !tc.wantErr {
+				var absentErr *packageAbsentError
+				assert.ErrorAs(t, err, &absentErr)
+			}
+		})
+	}
+}
+
+func TestCanonicalIdentityDiagnosticsDoNotExposeDependencyErrors(t *testing.T) {
+	const sentinelSecret = "source-token-do-not-disclose"
+	packager := &MockPackager{}
+	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).
+		Return((*layout.PackageLayout)(nil), errors.New(sentinelSecret)).Once()
+	resource := NewPackageResource(nil, packager, nil, nil).(*PackageResource)
+	identity := deployedPackageIdentity{Name: "deployed-name", Namespace: "team-a"}
+
+	err := resource.verifyCanonicalPackageName(context.Background(), NewTestPackageResourceModel(), identity)
+
+	var sourceErr *canonicalSourceError
+	require.ErrorAs(t, err, &sourceErr)
+	detail := canonicalIdentityDetail(err)
+	assert.Contains(t, detail, "No package mutation was performed")
+	assert.NotContains(t, detail, sentinelSecret)
+	packager.AssertExpectations(t)
+}
+
+func TestVerifyCanonicalPackageName(t *testing.T) {
+	packageLayout := newValidLoadPackageResult(t).Layout
+
+	tests := []struct {
+		name     string
+		identity deployedPackageIdentity
+		wantErr  bool
+	}{
+		{name: "matching canonical name", identity: deployedPackageIdentity{Name: "test-package", Namespace: "team-a"}},
+		{name: "alias differs from canonical name", identity: deployedPackageIdentity{Name: "test-package-alias", Namespace: "team-a"}, wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			packager := &MockPackager{}
+			packager.On("LoadPackage", mock.Anything, mock.Anything, mock.MatchedBy(func(opts zarfPackager.LoadOptions) bool {
+				return opts.Architecture == "arm64" && assert.ObjectsAreEqual(&zarfZoci.LayerSelection{}, opts.LayerSelection)
+			})).Return(packageLayout, nil).Once()
+			resource := NewPackageResource(nil, packager, nil, nil).(*PackageResource)
+
+			err := resource.verifyCanonicalPackageName(context.Background(), NewTestPackageResourceModel(WithArchitecture("arm64")), tc.identity)
+
+			assert.Equal(t, tc.wantErr, err != nil)
+			if tc.wantErr {
+				var mismatch *canonicalNameMismatchError
+				assert.ErrorAs(t, err, &mismatch)
+			}
+			packager.AssertExpectations(t)
+		})
+	}
+}
+
+func TestVerifyCanonicalPackageNameClassifiesTransportFailure(t *testing.T) {
+	packager := &MockPackager{}
+	resource := NewPackageResource(
+		&udsProviderConfig{InsecureForceHTTP: true},
+		packager,
+		nil,
+		nil,
+	).(*PackageResource)
+	model := NewTestPackageResourceModel(WithSource("oci://not a valid reference"))
+
+	err := resource.verifyCanonicalPackageName(context.Background(), model, deployedPackageIdentity{Name: "test-package"})
+
+	var sourceErr *canonicalSourceError
+	require.ErrorAs(t, err, &sourceErr)
+	assert.NotContains(t, canonicalIdentityDetail(err), "not a valid reference")
+	packager.AssertNotCalled(t, "LoadPackage", mock.Anything, mock.Anything, mock.Anything)
+}
+
+func TestVerifyCanonicalPackageNameCleansUpInspectionLayout(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "zarf.yaml"), []byte("apiVersion: zarf.dev/v1alpha1\nkind: ZarfPackageConfig\nmetadata:\n  name: test-package\n  version: 1.0.0\n  aggregateChecksum: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "checksums.txt"), nil, 0o600))
+	pkgLayout, err := layout.LoadFromDir(context.Background(), dir, layout.PackageLayoutOptions{})
+	require.NoError(t, err)
+	packager := &MockPackager{}
+	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(pkgLayout, nil).Once()
+	resource := NewPackageResource(nil, packager, nil, nil).(*PackageResource)
+
+	err = resource.verifyCanonicalPackageName(context.Background(), NewTestPackageResourceModel(), deployedPackageIdentity{Name: "test-package"})
+
+	require.NoError(t, err)
+	_, statErr := os.Stat(dir)
+	assert.True(t, os.IsNotExist(statErr), "inspection layout directory must be cleaned up")
+	packager.AssertExpectations(t)
+}
+
+func TestCanonicalMismatchDiagnosticIsActionable(t *testing.T) {
+	err := &canonicalNameMismatchError{deployedName: "deployed-name", canonicalName: "canonical-name", namespace: "team-a"}
+
+	detail := canonicalIdentityDetail(err)
+
+	assert.Equal(t, "Cannot manage package whose deployed name differs from its package-defined name", canonicalIdentitySummary(err))
+	assert.Contains(t, detail, "deployed-name")
+	assert.Contains(t, detail, "canonical-name")
+	assert.Contains(t, detail, "team-a")
+	assert.Contains(t, detail, "package-defined identity")
+	assert.Contains(t, detail, "remove the resource from configuration")
+	assert.Contains(t, detail, "tofu state rm")
+	assert.NotContains(t, detail, "configure the name")
+}
+
+func TestPackageResource_ImportStatePreservesSupportedIDsWithoutMutation(t *testing.T) {
+	for _, id := range []string{"test-pkg", "team-a:test-pkg"} {
+		t.Run(id, func(t *testing.T) {
+			cluster := &MockCluster{}
+			packager := &MockPackager{}
+			packageResource := NewPackageResource(nil, packager, nil, cluster).(*PackageResource)
+			var schemaResp resource.SchemaResponse
+			packageResource.Schema(context.Background(), resource.SchemaRequest{}, &schemaResp)
+			resp := resource.ImportStateResponse{State: tfsdk.State{
+				Schema: schemaResp.Schema,
+				Raw:    tftypes.NewValue(schemaResp.Schema.Type().TerraformType(context.Background()), nil),
+			}}
+
+			packageResource.ImportState(context.Background(), resource.ImportStateRequest{ID: id}, &resp)
+
+			require.False(t, resp.Diagnostics.HasError(), "import diagnostics: %v", resp.Diagnostics)
+			var imported PackageResourceModel
+			require.False(t, resp.State.Get(context.Background(), &imported).HasError())
+			assert.Equal(t, id, imported.ID.ValueString())
+			cluster.AssertNotCalled(t, "NewWithWait", mock.Anything)
+			packager.AssertNotCalled(t, "LoadPackage", mock.Anything, mock.Anything, mock.Anything)
+			packager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
+			packager.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
+		})
+	}
+}
+
 func TestGetOptionalComponentsToRemove(t *testing.T) {
 	tests := []struct {
 		name                  string
@@ -3801,111 +4375,60 @@ func TestUpdate_RemoveComponents(t *testing.T) {
 	tests := []struct {
 		name               string
 		componentsToRemove []string
-		removeCalled       bool
+		removeCalls        int
 	}{
 		{
 			name:               "remove single component",
 			componentsToRemove: []string{"this-is-my-component"},
-			removeCalled:       true,
+			removeCalls:        1,
 		},
 		{
 			name:               "remove no components",
 			componentsToRemove: []string{},
-			removeCalled:       false,
+			removeCalls:        0,
 		},
 		{
 			name:               "remove multiple components",
 			componentsToRemove: []string{"this-is-my-component", "this-is-also-a-component"},
-			removeCalled:       true,
+			removeCalls:        1,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			mockPackageComponentFilter := &MockPackageComponentFilter{}
-			mockPackageComponentFilter.On("ForRemove", mock.Anything).Return(mock.Anything)
-
 			mockCluster := MockCluster{}
 			cluster := zarfCluster.Cluster{}
 			mockCluster.On("NewWithWait", mock.Anything).Return(&cluster, nil)
 
 			mockPackager := &MockPackager{}
-			zarfPackage := v1alpha1.ZarfPackage{}
-			mockPackager.On("GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(zarfPackage, nil)
-			mockPackager.On("Remove", mock.Anything, mock.Anything, mock.Anything).Return(nil)
-
-			packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, &mockCluster).(*PackageResource)
-
-			// This is the meat of the test!
-			plan := NewTestPackageResourceModel()
-			err := packageResource.removeComponents(testCtx(t), plan, tc.componentsToRemove)
-
-			// Assertions
-			assert.NoError(t, err)
-
-			// Check that Deploy was called and the variables map was provided with the correct values
-			for _, call := range mockPackager.Calls {
-				if call.Method == "Deploy" {
-					deployOptions := call.Arguments[2].(zarfPackager.DeployOptions)
-					assert.NotNil(t, deployOptions.SetVariables)
-				}
+			zarfPackage := zarfAPI.Package{
+				Metadata: zarfAPI.PackageMetadata{Name: "test-package"},
+				Components: []zarfAPI.Component{
+					{Name: "this-is-my-component", Optional: true},
+					{Name: "this-is-also-a-component", Optional: true},
+				},
 			}
-
-			if tc.removeCalled {
-				// Validate that a remove filter was created with the correct inputs
-				mockPackageComponentFilter.AssertExpectations(t)
-				for _, call := range mockPackageComponentFilter.Calls {
-					if call.Method == "ForRemove" {
-						forRemoveOptions := call.Arguments[0].([]string)
-						assert.Equal(t, len(tc.componentsToRemove), len(forRemoveOptions))
-						for i := range forRemoveOptions {
-							assert.Equal(t, tc.componentsToRemove[i], forRemoveOptions[i])
-						}
+			var removedNames []string
+			mockPackager.On("Remove", mock.Anything, mock.Anything, mock.Anything).
+				Run(func(args mock.Arguments) {
+					for _, component := range args.Get(1).(zarfAPI.Package).Components {
+						removedNames = append(removedNames, component.Name)
 					}
-				}
+				}).Return(nil).Maybe()
 
-				// Validate that the remove function was called
-				mockPackager.AssertExpectations(t)
-			} else {
-				// Verify that functions were not called if we did not expect them to be
-				mockPackageComponentFilter.AssertNotCalled(t, "ForRemove")
+			packageResource := NewPackageResource(nil, mockPackager, nil, &mockCluster).(*PackageResource)
+
+			plan := NewTestPackageResourceModel()
+			err := packageResource.removeComponents(testCtx(t), plan, tc.componentsToRemove, testPackageIdentity(""), zarfPackage)
+
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tc.componentsToRemove, removedNames)
+			mockPackager.AssertNumberOfCalls(t, "Remove", tc.removeCalls)
+			if tc.removeCalls == 0 {
 				mockCluster.AssertNotCalled(t, "NewWithWait")
-				mockPackager.AssertNotCalled(t, "GetPackageFromSourceOrCluster")
-				mockPackager.AssertNotCalled(t, "Remove")
 			}
 		})
 	}
-}
-
-func TestPackageResource_RemoveComponentsUsesNegotiatedSourceOptions(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusUnauthorized)
-	}))
-	defer server.Close()
-
-	mockPackageComponentFilter := &MockPackageComponentFilter{}
-	mockPackageComponentFilter.On("ForRemove", mock.Anything).Return(mock.Anything)
-	mockCluster := &MockCluster{}
-	cluster := zarfCluster.Cluster{}
-	mockCluster.On("NewWithWait", mock.Anything).Return(&cluster, nil)
-	mockPackager := &MockPackager{}
-	mockPackager.On("GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(v1alpha1.ZarfPackage{}, nil)
-	mockPackager.On("Remove", mock.Anything, mock.Anything, mock.Anything).Return(nil)
-
-	packageResource := NewPackageResource(
-		&udsProviderConfig{InsecureForceHTTP: true},
-		mockPackager,
-		mockPackageComponentFilter,
-		mockCluster,
-	).(*PackageResource)
-	plan := NewTestPackageResourceModel(WithSource(testOCISource(server.URL)))
-
-	err := packageResource.removeComponents(testCtx(t), plan, []string{"component-a"})
-	require.NoError(t, err)
-
-	loadOptions := mockPackager.Calls[0].Arguments[4].(zarfPackager.LoadOptions)
-	assert.True(t, loadOptions.PlainHTTP)
 }
 
 func TestUpdate_TimeoutOnlyChangeSkipsPackageOperations(t *testing.T) {
@@ -3954,19 +4477,20 @@ func TestUpdate_TimeoutOnlyChangeSkipsPackageOperations(t *testing.T) {
 }
 
 func TestPackageResource_UpdateSuccessfulDeploymentRefreshesState(t *testing.T) {
-	packageLayout := newValidLoadPackageResult().Layout
-	deployedPackage := newLifecycleDeployedPackage(packageLayout,
+	packageLayout := newValidLoadPackageResult(t).Layout
+	deployedPackage := newLifecycleDeployedPackage(t, packageLayout,
 		zarfState.DeployedComponent{Name: "test-required-component-0", Status: zarfState.ComponentStatusSucceeded},
 		zarfState.DeployedComponent{Name: "test-optional-non-default-component-0", Status: zarfState.ComponentStatusSucceeded},
 	)
 	deployedPackage.Digest = "sha256:updated"
 	deployedPackage.Generation = 10
 	deployedPackage.NamespaceOverride = "updated"
-	clientset := fake.NewSimpleClientset()
+	existingPackage := newLifecycleDeployedPackage(t, packageLayout)
+	clientset := fake.NewSimpleClientset(newPackageStateSecret(t, existingPackage))
 	mockCluster := &MockCluster{}
-	mockCluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{Clientset: clientset}, nil).Once()
+	mockCluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{Clientset: clientset}, nil).Twice()
 	mockPackager := &MockPackager{}
-	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil).Once()
+	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil).Twice()
 	mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Run(func(_ mock.Arguments) {
 		_, err := clientset.CoreV1().Secrets(zarfState.ZarfNamespaceName).Create(
 			context.Background(),
@@ -3985,7 +4509,7 @@ func TestPackageResource_UpdateSuccessfulDeploymentRefreshesState(t *testing.T) 
 	stateModel := NewTestPackageResourceModel(
 		WithTimeout("30m"),
 		WithDeployedState(),
-		WithDeployedPackageIdentity(packageLayout.AsV1alpha1().Metadata.Name),
+		WithDeployedPackageIdentity(packageLayout.Definition().Metadata.Name),
 	)
 	planModel := stateModel
 	WithNamespace("updated")(&planModel)
@@ -3996,6 +4520,7 @@ func TestPackageResource_UpdateSuccessfulDeploymentRefreshesState(t *testing.T) 
 	resp := runUpdateLifecycleTest(t, packageResource, planModel, stateModel)
 
 	require.False(t, resp.Diagnostics.HasError(), "update diagnostics: %v", resp.Diagnostics)
+	mockPackager.AssertNumberOfCalls(t, "LoadPackage", 2)
 	updated := requirePackageState(t, resp.State)
 	assert.Equal(t, "arm64", updated.Architecture.ValueString())
 	assert.Equal(t, []string{"test-optional-default-component-0"}, mustStringSetElements(t, updated.OptionalComponents))
@@ -4004,10 +4529,12 @@ func TestPackageResource_UpdateSuccessfulDeploymentRefreshesState(t *testing.T) 
 }
 
 func TestPackageResource_UpdateFailedDeploymentDoesNotReplaceStateOrRemove(t *testing.T) {
-	packageLayout := newValidLoadPackageResult().Layout
+	packageLayout := newValidLoadPackageResult(t).Layout
+	existingPackage := newLifecycleDeployedPackage(t, packageLayout)
 	mockCluster := &MockCluster{}
+	mockCluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{Clientset: fake.NewSimpleClientset(newPackageStateSecret(t, existingPackage))}, nil).Once()
 	mockPackager := &MockPackager{}
-	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil).Once()
+	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil).Twice()
 	mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, errors.New("update deployment failed"))
 	mockPackageComponentFilter := &MockPackageComponentFilter{}
 	mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
@@ -4016,7 +4543,7 @@ func TestPackageResource_UpdateFailedDeploymentDoesNotReplaceStateOrRemove(t *te
 	stateModel := NewTestPackageResourceModel(
 		WithTimeout("30m"),
 		WithDeployedState(),
-		WithDeployedPackageIdentity(packageLayout.AsV1alpha1().Metadata.Name),
+		WithDeployedPackageIdentity(packageLayout.Definition().Metadata.Name),
 	)
 	planModel := stateModel
 	WithNamespace("updated")(&planModel)
@@ -4142,7 +4669,7 @@ func TestModifyPlan_SourceDigestLifecycle(t *testing.T) {
 			mockPackager := &MockPackager{}
 			mockPackager.On("PackageDigest", mock.Anything, source, mock.Anything).Return(tc.resolvedDigest, nil).Once()
 			if !tc.stateOnly {
-				mockPackager.On("LoadPackage", mock.Anything, source, mock.Anything).Return(newValidLoadPackageResult().Layout, nil).Once()
+				mockPackager.On("LoadPackage", mock.Anything, source, mock.Anything).Return(newValidLoadPackageResult(t).Layout, nil).Once()
 			}
 			r := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: true}, mockPackager, nil, nil).(*PackageResource)
 
@@ -4150,6 +4677,7 @@ func TestModifyPlan_SourceDigestLifecycle(t *testing.T) {
 				WithSource(source),
 				WithTimeout("30m"),
 				WithDeployedState(),
+				WithDeployedPackageIdentity("test-package"),
 				WithOptionalComponents([]string{}),
 			)
 			stateModel.SourceDigest = tc.stateDigest
@@ -4227,6 +4755,152 @@ func TestModifyPlan_PackageValidationDisabledSkipsDigestResolution(t *testing.T)
 	mockPackager.AssertNotCalled(t, "LoadPackage", mock.Anything, mock.Anything, mock.Anything)
 }
 
+func TestModifyPlan_RejectsPriorAliasWithoutClusterLookup(t *testing.T) {
+	packageLayout := newValidLoadPackageResult(t).Layout
+	packager := &MockPackager{}
+	packager.On("PackageDigest", mock.Anything, mock.Anything, mock.Anything).Return(testDigestA, nil).Once()
+	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil).Once()
+	cluster := &MockCluster{}
+	packageResource := NewPackageResource(
+		&udsProviderConfig{ValidatePackagesOnPlan: true},
+		packager,
+		nil,
+		cluster,
+	).(*PackageResource)
+	stateModel := NewTestPackageResourceModel(WithDeployedState())
+	stateModel.ID = types.StringValue("test-package-alias")
+	stateModel.Name = types.StringValue("test-package-alias")
+	planModel := stateModel
+	plan := buildTestPlan(t, packageResource, planModel)
+	resp := resource.ModifyPlanResponse{Plan: plan}
+
+	packageResource.ModifyPlan(context.Background(), resource.ModifyPlanRequest{
+		Config: buildTestConfig(t, packageResource, planModel),
+		Plan:   plan,
+		State:  buildTestState(t, packageResource, stateModel),
+	}, &resp)
+
+	require.True(t, resp.Diagnostics.HasError())
+	assert.Equal(t, "Cannot manage package whose deployed name differs from its package-defined name", resp.Diagnostics.Errors()[0].Summary())
+	assert.Contains(t, resp.Diagnostics.Errors()[0].Detail(), "test-package-alias")
+	cluster.AssertNotCalled(t, "NewWithWait", mock.Anything)
+	packager.AssertExpectations(t)
+}
+
+func TestModifyPlan_DefersPriorAliasWhenPackageValidationIsDisabled(t *testing.T) {
+	packager := &MockPackager{}
+	cluster := &MockCluster{}
+	packageResource := NewPackageResource(
+		&udsProviderConfig{ValidatePackagesOnPlan: false},
+		packager,
+		nil,
+		cluster,
+	).(*PackageResource)
+	stateModel := NewTestPackageResourceModel(WithDeployedState())
+	stateModel.ID = types.StringValue("test-package-alias")
+	stateModel.Name = types.StringValue("test-package-alias")
+	planModel := stateModel
+	plan := buildTestPlan(t, packageResource, planModel)
+	resp := resource.ModifyPlanResponse{Plan: plan}
+
+	packageResource.ModifyPlan(context.Background(), resource.ModifyPlanRequest{
+		Config: buildTestConfig(t, packageResource, planModel),
+		Plan:   plan,
+		State:  buildTestState(t, packageResource, stateModel),
+	}, &resp)
+
+	require.False(t, resp.Diagnostics.HasError(), "plan diagnostics: %v", resp.Diagnostics)
+	packager.AssertNotCalled(t, "LoadPackage", mock.Anything, mock.Anything, mock.Anything)
+	cluster.AssertNotCalled(t, "NewWithWait", mock.Anything)
+}
+
+func TestModifyPlan_UsesPriorIdentityForPlannedNamespaceReplacement(t *testing.T) {
+	packageLayout := newValidLoadPackageResult(t).Layout
+	packager := &MockPackager{}
+	packager.On("PackageDigest", mock.Anything, mock.Anything, mock.Anything).Return(testDigestA, nil).Once()
+	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil).Once()
+	cluster := &MockCluster{}
+	packageResource := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: true}, packager, nil, cluster).(*PackageResource)
+	stateModel := NewTestPackageResourceModel(WithDeployedState(), WithNamespace("team-a"))
+	stateModel.ID = types.StringValue("team-a:test-package")
+	stateModel.Name = types.StringValue("test-package")
+	planModel := stateModel
+	WithNamespace("team-b")(&planModel)
+	plan := buildTestPlan(t, packageResource, planModel)
+	resp := resource.ModifyPlanResponse{Plan: plan}
+
+	packageResource.ModifyPlan(context.Background(), resource.ModifyPlanRequest{
+		Config: buildTestConfig(t, packageResource, planModel),
+		Plan:   plan,
+		State:  buildTestState(t, packageResource, stateModel),
+	}, &resp)
+
+	require.False(t, resp.Diagnostics.HasError(), "plan diagnostics: %v", resp.Diagnostics)
+	packager.AssertExpectations(t)
+	cluster.AssertNotCalled(t, "NewWithWait", mock.Anything)
+}
+
+func TestModifyPlan_RejectsInconsistentPriorStateWithoutPackageOrClusterAccess(t *testing.T) {
+	packager := &MockPackager{}
+	cluster := &MockCluster{}
+	packageResource := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: true}, packager, nil, cluster).(*PackageResource)
+	stateModel := NewTestPackageResourceModel(WithDeployedState())
+	stateModel.Name = types.StringValue("stale-name")
+	planModel := stateModel
+	planModel.Source = types.StringValue("oci://ghcr.io/defenseunicorns/packages/test:updated")
+	plan := buildTestPlan(t, packageResource, planModel)
+	resp := resource.ModifyPlanResponse{Plan: plan}
+
+	packageResource.ModifyPlan(context.Background(), resource.ModifyPlanRequest{
+		Config: buildTestConfig(t, packageResource, planModel),
+		Plan:   plan,
+		State:  buildTestState(t, packageResource, stateModel),
+	}, &resp)
+
+	require.True(t, resp.Diagnostics.HasError())
+	assert.Equal(t, "Prior package state is inconsistent", resp.Diagnostics.Errors()[0].Summary())
+	packager.AssertNotCalled(t, "LoadPackage", mock.Anything, mock.Anything, mock.Anything)
+	cluster.AssertNotCalled(t, "NewWithWait", mock.Anything)
+}
+
+func TestModifyPlan_DefersCanonicalCheckForUnknownSourceOrIncompletePriorIdentity(t *testing.T) {
+	tests := []struct {
+		name   string
+		config func(*PackageResourceModel, *PackageResourceModel)
+	}{
+		{name: "unknown source", config: func(plan, _ *PackageResourceModel) { plan.Source = types.StringUnknown() }},
+		{name: "incomplete prior identity", config: func(_, state *PackageResourceModel) { state.Name = types.StringNull() }},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			packager := &MockPackager{}
+			cluster := &MockCluster{}
+			packageResource := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: true}, packager, nil, cluster).(*PackageResource)
+			stateModel := NewTestPackageResourceModel(WithDeployedState(), WithSignatureVerificationEnabled(false))
+			planModel := stateModel
+			planModel.Source = types.StringValue("oci://ghcr.io/defenseunicorns/packages/test:updated")
+			tc.config(&planModel, &stateModel)
+			if !planModel.Source.IsUnknown() {
+				packager.On("PackageDigest", mock.Anything, planModel.Source.ValueString(), mock.Anything).Return(testDigestA, nil).Once()
+			}
+			plan := buildTestPlan(t, packageResource, planModel)
+			resp := resource.ModifyPlanResponse{Plan: plan}
+
+			packageResource.ModifyPlan(context.Background(), resource.ModifyPlanRequest{
+				Config: buildTestConfig(t, packageResource, planModel),
+				Plan:   plan,
+				State:  buildTestState(t, packageResource, stateModel),
+			}, &resp)
+
+			require.False(t, resp.Diagnostics.HasError(), "plan diagnostics: %v", resp.Diagnostics)
+			packager.AssertNotCalled(t, "LoadPackage", mock.Anything, mock.Anything, mock.Anything)
+			cluster.AssertNotCalled(t, "NewWithWait", mock.Anything)
+			packager.AssertExpectations(t)
+		})
+	}
+}
+
 func TestModifyPlan_StateOnlyAndPackageChangeRunsPackageChecks(t *testing.T) {
 	mockPackager := &MockPackager{}
 	mockPackager.On("PackageDigest", mock.Anything, mock.Anything, mock.Anything).Return("sha256:resolved", nil).Once()
@@ -4256,7 +4930,7 @@ func TestModifyPlan_StateOnlyAndPackageChangeRunsPackageChecks(t *testing.T) {
 	}, &resp)
 
 	require.True(t, resp.Diagnostics.HasError())
-	assert.Contains(t, resp.Diagnostics.Errors()[0].Summary(), "Failed to load package")
+	assert.Contains(t, resp.Diagnostics.Errors()[0].Summary(), "Cannot verify package-defined name")
 	mockPackager.AssertCalled(t, "LoadPackage", mock.Anything, mock.Anything, mock.Anything)
 }
 
@@ -4277,17 +4951,16 @@ func TestIsStateOnlyUpdate_RejectsNonAllowlistedChange(t *testing.T) {
 }
 
 func TestValidateOptionalComponentsAgainstPackage(t *testing.T) {
-	boolTrue := true
-	pkgComponents := []v1alpha1.ZarfComponent{
-		{Name: "required-comp", Required: &boolTrue},
-		{Name: "optional-a"},
-		{Name: "optional-b"},
+	pkgComponents := []zarfAPI.Component{
+		{Name: "required-comp"},
+		{Name: "optional-a", Optional: true},
+		{Name: "optional-b", Optional: true},
 	}
 
 	tests := []struct {
 		name          string
 		requested     []string
-		pkgComponents []v1alpha1.ZarfComponent
+		pkgComponents []zarfAPI.Component
 		expectError   bool
 		errorContains []string
 	}{
@@ -4321,7 +4994,7 @@ func TestValidateOptionalComponentsAgainstPackage(t *testing.T) {
 		{
 			name:          "package with no optionals reports specific message",
 			requested:     []string{"anything"},
-			pkgComponents: []v1alpha1.ZarfComponent{{Name: "only-required", Required: &boolTrue}},
+			pkgComponents: []zarfAPI.Component{{Name: "only-required"}},
 			expectError:   true,
 			errorContains: []string{"no optional components"},
 		},
@@ -4342,11 +5015,68 @@ func TestValidateOptionalComponentsAgainstPackage(t *testing.T) {
 	}
 }
 
+func TestDeployAsNewOrUpdate_RemovesOnlyVerifiedContent(t *testing.T) {
+	// Removal must use the verified optional component's manifest content while
+	// leaving the same layout usable for deployment of the remaining component.
+	verifiedLayout := markTestPackageSigned(t, newTestPackageLayout(t, zarfAPI.Package{
+		Metadata: zarfAPI.PackageMetadata{Name: "test-package"},
+		Components: []zarfAPI.Component{
+			{Name: "required", Optional: false},
+			{Name: "optional", Optional: true, Manifests: []zarfAPI.Manifest{{Name: "verified-manifest", Files: []string{"verified.yaml"}}}},
+		},
+	}))
+	packager := &MockPackager{}
+	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(verifiedLayout, nil).Once()
+	var removed zarfAPI.Package
+	var removalValues zarfValue.Values
+	packager.On("Remove", mock.Anything, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) {
+			removed = args.Get(1).(zarfAPI.Package)
+			removalValues = args.Get(2).(zarfPackager.RemoveOptions).Values
+		}).Return(nil).Once()
+	var deployedNames []string
+	packager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) {
+			for _, component := range args.Get(1).(*layout.PackageLayout).Definition().Components {
+				deployedNames = append(deployedNames, component.Name)
+			}
+		}).Return(zarfPackager.DeployResult{}, nil).Once()
+	cluster := &MockCluster{}
+	cluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{}, nil)
+	r := NewPackageResource(nil, packager, nil, cluster).(*PackageResource)
+	r.verifyPackageSignatureFunc = func(_ context.Context, pkg *layout.PackageLayout, _ zarfSigning.VerifyBlobOptions) error {
+		assert.Same(t, verifiedLayout, pkg)
+		return nil
+	}
+	expectedOptional := verifiedLayout.Definition().Components[1]
+	oldPlan := NewTestPackageResourceModel(
+		WithOptionalComponents([]string{"optional"}),
+		WithPublicKey("test-public-key"),
+		WithValues(testDynamicStringValues(map[string]string{"release": "old"})),
+		WithSensitiveValues(testDynamicStringValues(map[string]string{"token": "old-secret"})),
+	)
+	newPlan := NewTestPackageResourceModel(
+		WithOptionalComponents([]string{}),
+		WithPublicKey("test-public-key"),
+		WithValues(testDynamicStringValues(map[string]string{"release": "new"})),
+		WithSensitiveValues(testDynamicStringValues(map[string]string{"token": "new-secret"})),
+	)
+	identity := testPackageIdentity("")
+
+	// Deselecting the optional component removes it before deploying the required one.
+	_, err := r.deployAsNewOrUpdate(testCtx(t), newPlan, oldPlan, identity)
+	require.NoError(t, err)
+	assert.Equal(t, []zarfAPI.Component{expectedOptional}, removed.Components)
+	assert.Equal(t, zarfValue.Values{"release": "new", "token": "new-secret"}, removalValues, "removal must use values from the verified planned package revision")
+	assert.Equal(t, []string{"required"}, deployedNames, "removal filtering must not mutate the deployment layout")
+	packager.AssertExpectations(t)
+}
+
 func TestDeployAsNewOrUpdate_OptionalComponentRemoval(t *testing.T) {
-	boolFalse := false
-	zarfPkg := v1alpha1.ZarfPackage{
-		Components: []v1alpha1.ZarfComponent{
-			{Name: "metrics", Required: &boolFalse},
+	zarfPkg := zarfAPI.Package{
+		Metadata: zarfAPI.PackageMetadata{Name: "test-package"},
+		Components: []zarfAPI.Component{
+			{Name: "metrics", Optional: true},
 		},
 	}
 
@@ -4356,22 +5086,34 @@ func TestDeployAsNewOrUpdate_OptionalComponentRemoval(t *testing.T) {
 
 	mockPackager := &MockPackager{}
 	mockPackager.On("GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(zarfPkg, nil)
-	mockPackager.On("Remove", mock.Anything, mock.Anything, mock.Anything).Return(nil)
-	validResult := newValidLoadPackageResult()
+	verificationCalls := 0
+	mockPackager.On("Remove", mock.Anything, mock.Anything, mock.Anything).
+		Run(func(mock.Arguments) { assert.Equal(t, 1, verificationCalls, "verify before removing components") }).Return(nil)
+	validResult := newValidLoadPackageResult(t)
+	validResult.Layout = markTestPackageSigned(t, validResult.Layout)
 	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(validResult.Layout, nil)
-	mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, nil)
+	mockPackager.On("Deploy", mock.Anything, validResult.Layout, mock.Anything).Return(packager.DeployResult{}, nil)
 
 	mockPackageComponentFilter := &MockPackageComponentFilter{}
 	mockPackageComponentFilter.On("ForRemove", mock.Anything).Return(mock.Anything)
 	mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
 
-	oldPlan := NewTestPackageResourceModel(WithOptionalComponents([]string{"metrics"}))
-	newPlan := NewTestPackageResourceModel(WithOptionalComponents([]string{}))
+	oldPlan := NewTestPackageResourceModel(WithOptionalComponents([]string{"metrics"}), WithPublicKey("test-public-key"))
+	newPlan := NewTestPackageResourceModel(WithOptionalComponents([]string{}), WithPublicKey("test-public-key"))
+	identity := deployedPackageIdentity{
+		ID: "test-package", Name: "test-package",
+		Package: withPackageDefinition(zarfState.DeployedPackage{Name: "test-package"}, zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{Name: "test-package"}}),
+	}
 
 	packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, &mockCluster).(*PackageResource)
+	packageResource.verifyPackageSignatureFunc = func(_ context.Context, verified *layout.PackageLayout, _ zarfSigning.VerifyBlobOptions) error {
+		assert.Same(t, validResult.Layout, verified)
+		verificationCalls++
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	_, err := packageResource.deployAsNewOrUpdate(ctx, newPlan, oldPlan)
+	_, err := packageResource.deployAsNewOrUpdate(ctx, newPlan, oldPlan, identity)
 
 	assert.NoError(t, err)
 
@@ -4382,128 +5124,64 @@ func TestDeployAsNewOrUpdate_OptionalComponentRemoval(t *testing.T) {
 		}
 	}
 	assert.Equal(t, []string{"metrics"}, forRemoveArgs, "ForRemove should be called with the removed optional component")
+	assert.Equal(t, 1, verificationCalls, "the deployment layout should be verified only once")
+	mockPackager.AssertNumberOfCalls(t, "LoadPackage", 1)
 	mockPackager.AssertCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
-}
-
-func TestDeployAsNewOrUpdate_RejectsPackageNameChange(t *testing.T) {
-	loadedPackage := newValidLoadPackageResult()
-	renamedPackage := loadedPackage.Layout.AsV1alpha1()
-	renamedPackage.Metadata.Name = "renamed-package"
-	loadedPackage.Layout.PackageDefinition = zarfAPI.NewPackageDefinitionFromV1alpha1(renamedPackage)
-	loadedPackage.Layout.SetRegistryDigest(testDigestB)
-
-	mockPackager := &MockPackager{}
-	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(loadedPackage.Layout, nil).Once()
-	mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, nil)
-
-	mockPackageComponentFilter := &MockPackageComponentFilter{}
-	mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
-
-	oldPlan := NewTestPackageResourceModel(WithDeployedState(), WithOptionalComponents([]string{}), WithSourceDigest(testDigestA))
-	oldPlan.Name = types.StringValue("original-package")
-	newPlan := oldPlan
-	newPlan.ID = types.StringUnknown()
-	newPlan.Name = types.StringUnknown()
-	newPlan.SourceDigest = types.StringValue(testDigestB)
-
-	packageResource := NewPackageResource(
-		&udsProviderConfig{ValidatePackagesOnPlan: true},
-		mockPackager,
-		mockPackageComponentFilter,
-		nil,
-	).(*PackageResource)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	_, err := packageResource.deployAsNewOrUpdate(ctx, newPlan, oldPlan)
-
-	if assert.Error(t, err) {
-		assert.Contains(t, err.Error(), "original-package")
-		assert.Contains(t, err.Error(), "renamed-package")
-	}
-	mockPackager.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
-	mockPackager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
 }
 
 func TestDeployAsNewOrUpdate_RemovesRequiredComponentUsingLoadedDigestWhenPlanValidationDisabled(t *testing.T) {
-	oldPackage := newValidLoadPackageResult().Layout
-	oldDefinition := oldPackage.AsV1alpha1()
-	removedComponent := oldDefinition.Components[0].Name
-	deployedPackage := newLifecycleDeployedPackage(
-		oldPackage,
-		zarfState.DeployedComponent{Name: removedComponent},
+	oldPackage := newValidLoadPackageResult(t).Layout
+	definition := oldPackage.Definition()
+	removedComponent := definition.Components[0].Name
+	identity := testPackageIdentity("")
+	identity.Package = newLifecycleDeployedPackage(t, oldPackage, zarfState.DeployedComponent{Name: removedComponent})
+	definition.Components = definition.Components[1:]
+	newPackage := newTestPackageLayout(t, definition)
+	newPackage.SetRegistryDigest(testDigestB)
+
+	packager := &MockPackager{}
+	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(newPackage, nil).Once()
+	packager.On("Remove", mock.Anything, mock.MatchedBy(func(pkg zarfAPI.Package) bool {
+		return len(pkg.Components) == 1 && pkg.Components[0].Name == removedComponent
+	}), mock.Anything).Return(nil).Once()
+	packager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(zarfPackager.DeployResult{}, nil).Once()
+	cluster := &MockCluster{}
+	cluster.On("NewWithWait", mock.Anything).Return(newFakeCluster(), nil).Once()
+
+	oldPlan := NewTestPackageResourceModel(
+		WithDeployedState(),
+		WithDeployedPackageIdentity(identity.Name),
+		WithOptionalComponents([]string{}),
+		WithSourceDigest(testDigestA),
 	)
-	cluster := &zarfCluster.Cluster{
-		Clientset: fake.NewSimpleClientset(newPackageStateSecret(t, deployedPackage)),
-	}
-	mockCluster := &MockCluster{}
-	mockCluster.On("NewWithWait", mock.Anything).Return(cluster, nil).Maybe()
-
-	loadedPackage := newValidLoadPackageResult()
-	newDefinition := loadedPackage.Layout.AsV1alpha1()
-	newDefinition.Components = newDefinition.Components[1:]
-	loadedPackage.Layout.PackageDefinition = zarfAPI.NewPackageDefinitionFromV1alpha1(newDefinition)
-	loadedPackage.Layout.SetRegistryDigest(testDigestB)
-
-	mockPackager := &MockPackager{}
-	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(loadedPackage.Layout, nil).Once()
-	mockPackager.On("GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(oldPackage.PackageDefinition, nil).Maybe()
-	mockPackager.On("Remove", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
-	mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, nil)
-
-	mockPackageComponentFilter := &MockPackageComponentFilter{}
-	mockPackageComponentFilter.On("ForRemove", mock.Anything).Return(mock.Anything).Maybe()
-	mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
-
-	oldPlan := NewTestPackageResourceModel(WithDeployedState(), WithOptionalComponents([]string{}), WithSourceDigest(testDigestA))
-	oldPlan.Name = types.StringValue(oldDefinition.Metadata.Name)
 	newPlan := oldPlan
 	newPlan.SourceDigest = types.StringUnknown()
 
-	packageResource := NewPackageResource(
-		&udsProviderConfig{ValidatePackagesOnPlan: false},
-		mockPackager,
-		mockPackageComponentFilter,
-		mockCluster,
-	).(*PackageResource)
-
-	_, err := packageResource.deployAsNewOrUpdate(testCtx(t), newPlan, oldPlan)
+	r := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: false}, packager, udsPackager.NewPackageComponentFilter(), cluster).(*PackageResource)
+	result, err := r.deployAsNewOrUpdate(testCtx(t), newPlan, oldPlan, identity)
 
 	require.NoError(t, err)
-	mockPackager.AssertCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
-	var removedDefinition v1alpha1.ZarfPackage
-	removeCalled := false
-	for _, call := range mockPackager.Calls {
-		if call.Method == "Remove" {
-			removedDefinition = call.Arguments.Get(1).(v1alpha1.ZarfPackage)
-			removeCalled = true
-			break
-		}
-	}
-	require.True(t, removeCalled)
-	require.Len(t, removedDefinition.Components, 1)
-	assert.Equal(t, removedComponent, removedDefinition.Components[0].Name)
-	mockPackager.AssertCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
+	assert.Equal(t, testDigestB, result.SourceDigest.ValueString())
+	packager.AssertExpectations(t)
+	cluster.AssertExpectations(t)
 }
 
 func TestDeployAsNewOrUpdate_RejectsPackageKindChange(t *testing.T) {
-	loadedPackage := newValidLoadPackageResult()
-	newDefinition := loadedPackage.Layout.AsV1alpha1()
-	newDefinition.Kind = v1alpha1.ZarfInitConfig
-	loadedPackage.Layout.PackageDefinition = zarfAPI.NewPackageDefinitionFromV1alpha1(newDefinition)
-	loadedPackage.Layout.SetRegistryDigest(testDigestB)
+	definition := newValidLoadPackageResult(t).Layout.Definition()
+	definition.Kind = zarfAPI.ZarfInitConfig
+	pkgLayout := newTestPackageLayout(t, definition)
+	pkgLayout.SetRegistryDigest(testDigestB)
 
 	mockPackager := &MockPackager{}
-	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(loadedPackage.Layout, nil).Once()
+	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(pkgLayout, nil).Once()
 	mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, nil)
 
 	mockPackageComponentFilter := &MockPackageComponentFilter{}
 	mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
 
 	oldPlan := NewTestPackageResourceModel(WithDeployedState(), WithOptionalComponents([]string{}), WithSourceDigest(testDigestA))
-	oldPlan.Name = types.StringValue(newDefinition.Metadata.Name)
-	oldPlan.Kind = types.StringValue(string(v1alpha1.ZarfPackageConfig))
+	oldPlan.Name = types.StringValue(definition.Metadata.Name)
+	oldPlan.Kind = types.StringValue(string(zarfAPI.ZarfPackageConfig))
 	newPlan := oldPlan
 	newPlan.Kind = types.StringUnknown()
 	newPlan.SourceDigest = types.StringValue(testDigestB)
@@ -4515,28 +5193,28 @@ func TestDeployAsNewOrUpdate_RejectsPackageKindChange(t *testing.T) {
 		nil,
 	).(*PackageResource)
 
-	_, err := packageResource.deployAsNewOrUpdate(testCtx(t), newPlan, oldPlan)
+	_, err := packageResource.deployAsNewOrUpdate(testCtx(t), newPlan, oldPlan, testPackageIdentity(""))
 
 	if assert.Error(t, err) {
-		assert.Contains(t, err.Error(), string(v1alpha1.ZarfPackageConfig))
-		assert.Contains(t, err.Error(), string(v1alpha1.ZarfInitConfig))
+		assert.Contains(t, err.Error(), string(zarfAPI.ZarfPackageConfig))
+		assert.Contains(t, err.Error(), string(zarfAPI.ZarfInitConfig))
 	}
 	mockPackager.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
 	mockPackager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
 }
 
 func TestDeployAsNewOrUpdate_SignatureFailureDoesNotMutate(t *testing.T) {
-	loadedPackage := newValidLoadPackageResult()
-	loadedPackage.Layout.PackageDefinition.SetBuildSigned(true)
-	packageName := loadedPackage.Layout.AsV1alpha1().Metadata.Name
+	pkgLayout := markTestPackageSigned(t, newValidLoadPackageResult(t).Layout)
+	packageName := pkgLayout.Definition().Metadata.Name
 
 	mockPackager := &MockPackager{}
-	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(loadedPackage.Layout, nil).Once()
+	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(pkgLayout, nil).Once()
 	mockPackageComponentFilter := &MockPackageComponentFilter{}
 
 	oldPlan := NewTestPackageResourceModel(
 		WithDeployedState(),
 		WithDeployedPackageIdentity(packageName),
+		WithPublicKey("test-public-key"),
 		WithComponents([]ComponentModel{NewTestComponentModel("test-required-component-0")}),
 	)
 	newPlan := oldPlan
@@ -4547,18 +5225,41 @@ func TestDeployAsNewOrUpdate_SignatureFailureDoesNotMutate(t *testing.T) {
 		return errors.New("signature verification failed")
 	}
 
-	_, err := packageResource.deployAsNewOrUpdate(testCtx(t), newPlan, oldPlan)
+	_, err := packageResource.deployAsNewOrUpdate(testCtx(t), newPlan, oldPlan, testPackageIdentity(""))
 
 	require.ErrorContains(t, err, "signature verification failed")
 	mockPackager.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
 	mockPackager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
 }
 
+func TestDeployAsNewOrUpdate_RejectsBetaVariablesBeforeComponentRemoval(t *testing.T) {
+	pkgLayout := newTestPackageLayout(t, zarfAPI.Package{
+		APIVersion: v1beta1.APIVersion,
+		Metadata:   zarfAPI.PackageMetadata{Name: "test-package"},
+		Components: []zarfAPI.Component{{Name: "optional", Optional: true}},
+	})
+	packager := &MockPackager{}
+	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(pkgLayout, nil).Once()
+	r := NewPackageResource(nil, packager, nil, &MockCluster{}).(*PackageResource)
+	oldPlan := NewTestPackageResourceModel(WithOptionalComponents([]string{"optional"}))
+	newPlan := NewTestPackageResourceModel(
+		WithOptionalComponents([]string{}),
+		WithVars([]VariableModel{{Name: types.StringValue("EXAMPLE"), Value: types.StringValue("value")}}),
+	)
+
+	_, err := r.deployAsNewOrUpdate(testCtx(t), newPlan, oldPlan, testPackageIdentity(""))
+
+	require.ErrorContains(t, err, "Zarf v1beta1 packages do not support vars")
+	packager.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
+	packager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
+	packager.AssertExpectations(t)
+}
+
 func TestDeployAsNewOrUpdate_RemovalFailureSkipsUpsert(t *testing.T) {
-	boolFalse := false
-	zarfPkg := v1alpha1.ZarfPackage{
-		Components: []v1alpha1.ZarfComponent{
-			{Name: "metrics", Required: &boolFalse},
+	zarfPkg := zarfAPI.Package{
+		Metadata: zarfAPI.PackageMetadata{Name: "test-package"},
+		Components: []zarfAPI.Component{
+			{Name: "metrics", Optional: true},
 		},
 	}
 
@@ -4567,25 +5268,143 @@ func TestDeployAsNewOrUpdate_RemovalFailureSkipsUpsert(t *testing.T) {
 	mockCluster.On("NewWithWait", mock.Anything).Return(&cluster, nil)
 
 	mockPackager := &MockPackager{}
-	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(newValidLoadPackageResult().Layout, nil).Once()
+	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(newValidLoadPackageResult(t).Layout, nil).Once()
 	mockPackager.On("GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(zarfPkg, nil)
 	mockPackager.On("Remove", mock.Anything, mock.Anything, mock.Anything).Return(fmt.Errorf("remove failed"))
+	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(newValidLoadPackageResult(t).Layout, nil).Once()
 
 	mockPackageComponentFilter := &MockPackageComponentFilter{}
 	mockPackageComponentFilter.On("ForRemove", mock.Anything).Return(mock.Anything)
 
 	oldPlan := NewTestPackageResourceModel(WithOptionalComponents([]string{"metrics"}))
 	newPlan := NewTestPackageResourceModel(WithOptionalComponents([]string{}))
+	identity := deployedPackageIdentity{
+		ID: "test-package", Name: "test-package",
+		Package: withPackageDefinition(zarfState.DeployedPackage{Name: "test-package"}, zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{Name: "test-package"}}),
+	}
 
 	packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, &mockCluster).(*PackageResource)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	_, err := packageResource.deployAsNewOrUpdate(ctx, newPlan, oldPlan)
+	_, err := packageResource.deployAsNewOrUpdate(ctx, newPlan, oldPlan, identity)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "remove failed")
 	mockPackager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
 	mockPackager.AssertNumberOfCalls(t, "LoadPackage", 1)
+}
+
+func TestDeployAsNewOrUpdate_RejectsInvalidIdentityBeforeRemovalCalculation(t *testing.T) {
+	packager := &MockPackager{}
+	filter := &MockPackageComponentFilter{}
+	cluster := &MockCluster{}
+	packageResource := NewPackageResource(nil, packager, filter, cluster).(*PackageResource)
+	oldPlan := NewTestPackageResourceModel(
+		WithComponents(NewComponentModelsFromNames([]string{"legacy"})),
+		WithOptionalComponents([]string{"optional"}),
+	)
+	newPlan := NewTestPackageResourceModel(
+		WithComponents(NewComponentModelsFromNames(nil)),
+		WithOptionalComponents([]string{}),
+	)
+
+	_, err := packageResource.deployAsNewOrUpdate(testCtx(t), newPlan, oldPlan, deployedPackageIdentity{})
+
+	var identityErr *remoteIdentityError
+	require.ErrorAs(t, err, &identityErr)
+	filter.AssertNotCalled(t, "ForRemove", mock.Anything)
+	filter.AssertNotCalled(t, "ForDeploy", mock.Anything)
+	cluster.AssertNotCalled(t, "NewWithWait", mock.Anything)
+	packager.AssertNotCalled(t, "GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	packager.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
+	packager.AssertNotCalled(t, "LoadPackage", mock.Anything, mock.Anything, mock.Anything)
+	packager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
+}
+
+func TestDeployAsNewOrUpdate_RevalidatesMutationPackageNames(t *testing.T) {
+	t.Run("component removal identity", func(t *testing.T) {
+		cluster := &MockCluster{}
+		cluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{}, nil).Once()
+		packager := &MockPackager{}
+		packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(newTestPackageLayout(t, zarfAPI.Package{
+			Metadata:   zarfAPI.PackageMetadata{Name: "changed-name"},
+			Components: []zarfAPI.Component{{Name: "optional", Optional: true}},
+		}), nil).Once()
+		packager.On("GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+			Return(zarfAPI.Package{
+				Metadata:   zarfAPI.PackageMetadata{Name: "changed-name"},
+				Components: []zarfAPI.Component{{Name: "optional", Optional: true}},
+			}, nil).Once()
+		filter := &MockPackageComponentFilter{}
+		filter.On("ForRemove", mock.Anything).Return(mock.Anything).Once()
+		resource := NewPackageResource(nil, packager, filter, cluster).(*PackageResource)
+		oldPlan := NewTestPackageResourceModel(WithOptionalComponents([]string{"optional"}))
+		newPlan := NewTestPackageResourceModel(WithOptionalComponents([]string{}))
+
+		result, err := resource.deployAsNewOrUpdate(testCtx(t), newPlan, oldPlan, testPackageIdentity(""))
+
+		var mismatch *canonicalNameMismatchError
+		require.ErrorAs(t, err, &mismatch)
+		assert.Equal(t, newPlan.Name, result.Name)
+		packager.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
+		packager.AssertNumberOfCalls(t, "LoadPackage", 1)
+		packager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("mixed removal identity", func(t *testing.T) {
+		cluster := &MockCluster{}
+		cluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{}, nil).Once()
+		packager := &MockPackager{}
+		packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(newTestPackageLayout(t, zarfAPI.Package{
+			Metadata:   zarfAPI.PackageMetadata{Name: "changed-name"},
+			Components: []zarfAPI.Component{{Name: "required", Optional: false}, {Name: "optional", Optional: true}},
+		}), nil).Once()
+		packager.On("GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+			Return(zarfAPI.Package{
+				Metadata: zarfAPI.PackageMetadata{Name: "test-package"},
+				Components: []zarfAPI.Component{
+					{Name: "required", Optional: false},
+					{Name: "optional", Optional: true},
+				},
+			}, nil).Once()
+		packager.On("GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+			Return(zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{Name: "changed-name"}}, nil).Once()
+		filter := &MockPackageComponentFilter{}
+		filter.On("ForRemove", mock.Anything).Return(mock.Anything).Twice()
+		resource := NewPackageResource(nil, packager, filter, cluster).(*PackageResource)
+		oldPlan := NewTestPackageResourceModel(WithComponents(NewComponentModelsFromNames([]string{"required", "optional"})))
+		newPlan := NewTestPackageResourceModel(WithComponents(NewComponentModelsFromNames(nil)))
+
+		result, err := resource.deployAsNewOrUpdate(testCtx(t), newPlan, oldPlan, testPackageIdentity(""))
+
+		var mismatch *canonicalNameMismatchError
+		require.ErrorAs(t, err, &mismatch)
+		assert.Equal(t, newPlan.Name, result.Name)
+		packager.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
+		packager.AssertNumberOfCalls(t, "LoadPackage", 1)
+		packager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("deployment load", func(t *testing.T) {
+		packager := &MockPackager{}
+		packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(
+			newTestPackageLayout(t, zarfAPI.Package{
+				Metadata: zarfAPI.PackageMetadata{Name: "changed-name"},
+			}), nil,
+		).Once()
+		filter := &MockPackageComponentFilter{}
+		resource := NewPackageResource(nil, packager, filter, &MockCluster{}).(*PackageResource)
+		newPlan := NewTestPackageResourceModel()
+
+		result, err := resource.deployAsNewOrUpdate(testCtx(t), newPlan, newPlan, testPackageIdentity(""))
+
+		var mismatch *canonicalNameMismatchError
+		require.ErrorAs(t, err, &mismatch)
+		assert.Equal(t, newPlan.Name, result.Name)
+		filter.AssertNotCalled(t, "ForDeploy", mock.Anything)
+		packager.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
+		packager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
+	})
 }
 
 // Helper function to convert a slice of HelmChartPathValueModel to types.Set
@@ -4792,7 +5611,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 	tests := []struct {
 		name                  string
 		input                 []ComponentModel
-		expectedMap           map[string]map[string]map[string]any
+		expectedMap           zarfPackager.ValuesOverrides
 		expectedErrorContains string
 	}{
 		{
@@ -4803,7 +5622,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					Overrides: componentChartValuesSliceToSet([]ComponentChartValuesModel{}),
 				},
 			},
-			expectedMap:           map[string]map[string]map[string]any{},
+			expectedMap:           zarfPackager.ValuesOverrides{},
 			expectedErrorContains: "",
 		},
 		{
@@ -4818,7 +5637,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap:           map[string]map[string]map[string]any{},
+			expectedMap:           zarfPackager.ValuesOverrides{},
 			expectedErrorContains: "",
 		},
 		{
@@ -4836,7 +5655,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"path1": "component1chart1path1Value",
@@ -4859,7 +5678,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"path1": map[string]any{
@@ -4890,7 +5709,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"path1": "component1chart1path1Value",
@@ -4922,7 +5741,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"path1": map[string]any{
@@ -4952,7 +5771,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"sensitivePath1": "component1chart1sensitivePath1Value",
@@ -4975,7 +5794,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"sensitivePath1": map[string]any{
@@ -5006,7 +5825,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"sensitivePath1": "component1chart1sensitivePath1Value",
@@ -5038,7 +5857,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"sensitivePath1": map[string]any{
@@ -5071,7 +5890,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"path1":          "component1chart1path1Value",
@@ -5098,7 +5917,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"path1": map[string]any{
@@ -5138,7 +5957,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"path1":          "component1chart1path1Value",
@@ -5178,7 +5997,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"path1": map[string]any{
@@ -5213,7 +6032,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					Overrides: componentChartValuesSliceToSet([]ComponentChartValuesModel{}),
 				},
 			},
-			expectedMap:           map[string]map[string]map[string]any{},
+			expectedMap:           zarfPackager.ValuesOverrides{},
 			expectedErrorContains: "",
 		},
 		{
@@ -5236,7 +6055,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap:           map[string]map[string]map[string]any{},
+			expectedMap:           zarfPackager.ValuesOverrides{},
 			expectedErrorContains: "",
 		},
 		{
@@ -5265,7 +6084,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"path1": "component1chart1path1Value",
@@ -5304,7 +6123,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"path1": map[string]any{
@@ -5360,7 +6179,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"path1": "component1chart1path1Value",
@@ -5418,7 +6237,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"path1": map[string]any{
@@ -5471,7 +6290,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"sensitivePath1": "component1chart1sensitivePath1Value",
@@ -5510,7 +6329,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"sensitivePath1": map[string]any{
@@ -5566,7 +6385,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"sensitivePath1": "component1chart1sensitivePath1Value",
@@ -5617,7 +6436,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"path1":          "component1chart1path1Value",
@@ -5664,7 +6483,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"path1": map[string]any{
@@ -5738,7 +6557,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"path1":          "component1chart1path1Value",
@@ -5812,7 +6631,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"path1": map[string]any{
@@ -5866,7 +6685,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"replicaCount": 3,
@@ -5889,7 +6708,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"cpuLimit": 1.5,
@@ -5912,7 +6731,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"enabled": true,
@@ -5935,7 +6754,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"debug": false,
@@ -5958,7 +6777,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"port": "8080",
@@ -5984,7 +6803,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"config": map[string]any{
@@ -6012,7 +6831,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"secretPort": 9000,
@@ -6035,7 +6854,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"tlsEnabled": true,
@@ -6058,7 +6877,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"apiKey": "secret123",
@@ -6086,7 +6905,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"replicas":  3,
@@ -6112,7 +6931,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap:           map[string]map[string]map[string]any{},
+			expectedMap:           zarfPackager.ValuesOverrides{},
 			expectedErrorContains: "chart 'chart1' is defined multiple times in component 'component1",
 		},
 		{
@@ -6131,7 +6950,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap:           map[string]map[string]map[string]any{},
+			expectedMap:           zarfPackager.ValuesOverrides{},
 			expectedErrorContains: "path 'path1' is defined multiple times in overrides for chart 'chart1' of component 'component1'",
 		},
 		{
@@ -6150,7 +6969,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap:           map[string]map[string]map[string]any{},
+			expectedMap:           zarfPackager.ValuesOverrides{},
 			expectedErrorContains: "path 'sensitivePath1' is defined multiple times in overrides for chart 'chart1' of component 'component1'",
 		},
 		{
@@ -6171,7 +6990,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap:           map[string]map[string]map[string]any{},
+			expectedMap:           zarfPackager.ValuesOverrides{},
 			expectedErrorContains: "path 'path1' is defined multiple times in overrides for chart 'chart1' of component 'component1'",
 		},
 		{
@@ -6192,7 +7011,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"enabled":  "yes",
@@ -6220,7 +7039,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"replicas": 3,
@@ -6245,7 +7064,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap: map[string]map[string]map[string]any{
+			expectedMap: zarfPackager.ValuesOverrides{
 				"component1": {
 					"chart1": {
 						"bigval": uint64(18446744073709551615),
@@ -6269,7 +7088,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap:           map[string]map[string]map[string]any{},
+			expectedMap:           zarfPackager.ValuesOverrides{},
 			expectedErrorContains: "path 'path1.nestedPath' is defined multiple times in overrides for chart 'chart1' of component 'component1'",
 		},
 		{
@@ -6288,7 +7107,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap:           map[string]map[string]map[string]any{},
+			expectedMap:           zarfPackager.ValuesOverrides{},
 			expectedErrorContains: "path 'sensitivePath1.nestedPath' is defined multiple times in overrides for chart 'chart1' of component 'component1'",
 		},
 		{
@@ -6309,7 +7128,7 @@ func TestFlattenComponentOverrides(t *testing.T) {
 					}),
 				},
 			},
-			expectedMap:           map[string]map[string]map[string]any{},
+			expectedMap:           zarfPackager.ValuesOverrides{},
 			expectedErrorContains: "path 'path1.nestedPath' is defined multiple times in overrides for chart 'chart1' of component 'component1'",
 		},
 	}
@@ -6379,8 +7198,7 @@ func TestGetPackageOverrideName(t *testing.T) {
 		source := "oci://ghcr.io/defenseunicorns/packages/test:latest"
 		model := NewTestPackageResourceModel(WithSource(source))
 
-		expectedHash := sha1.Sum([]byte(source))
-		expectedName := fmt.Sprintf("zarf-package-%x.tar.zst", expectedHash)
+		expectedName := "zarf-package-5595d89cf15445fc3f1ceab2e4dbf8d888ec611a.tar.zst"
 
 		assert.Equal(t, expectedName, getPackageOverrideName(model))
 	})
@@ -6389,8 +7207,7 @@ func TestGetPackageOverrideName(t *testing.T) {
 		source := filepath.Join("some", "nested", "dir", "custom-package.tar.zst")
 		model := NewTestPackageResourceModel(WithSource(source))
 
-		expectedHash := sha1.Sum([]byte(filepath.Base(source)))
-		expectedName := fmt.Sprintf("zarf-package-%x.tar.zst", expectedHash)
+		expectedName := "zarf-package-2dd426304c2869f645e9b7ee3371e0f3b4d81e88.tar.zst"
 
 		assert.Equal(t, expectedName, getPackageOverrideName(model))
 	})
@@ -6431,8 +7248,39 @@ func TestPackageResource_ValidateConfig_SignatureVerification(t *testing.T) {
 		errorMsg    string
 	}{
 		{
-			name:        "no error when signature_verification absent",
-			configFunc:  func() PackageResourceModel { return NewTestPackageResourceModel() },
+			name: "error when signature_verification absent",
+			configFunc: func() PackageResourceModel {
+				model := NewTestPackageResourceModel()
+				model.SignatureVerification = types.ObjectNull(signatureVerificationAttrTypes)
+				return model
+			},
+			expectError: true,
+			errorMsg:    "requires `public_key` or `keyless`",
+		},
+		{
+			name: "verify=true without material",
+			configFunc: func() PackageResourceModel {
+				return NewTestPackageResourceModel(WithSignatureVerificationEnabled(true))
+			},
+			expectError: true,
+			errorMsg:    "requires `public_key` or `keyless`",
+		},
+		{
+			name: "unknown verify defers validation",
+			configFunc: func() PackageResourceModel {
+				sig := newTestSigVerification(true, "", nil)
+				sig.Verify = types.BoolUnknown()
+				return NewTestPackageResourceModel(withSigVerification(sig))
+			},
+			expectError: false,
+		},
+		{
+			name: "unknown public key defers validation",
+			configFunc: func() PackageResourceModel {
+				sig := newTestSigVerification(true, "", nil)
+				sig.PublicKey = types.StringUnknown()
+				return NewTestPackageResourceModel(withSigVerification(sig))
+			},
 			expectError: false,
 		},
 		{
@@ -7229,7 +8077,7 @@ func TestPackageResource_RunPackagePlanChecks_ReturnsLoadErrWhenValuesRequirePac
 		))),
 	)
 	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(
-		&layout.PackageLayout{PackageDefinition: zarfAPI.NewPackageDefinitionFromV1alpha1(v1alpha1.ZarfPackage{})},
+		&layout.PackageLayout{},
 		fmt.Errorf("package metadata unavailable"),
 	)
 	packageResource := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: true}, mockPackager, nil, nil).(*PackageResource)
@@ -7361,7 +8209,9 @@ func TestBuildVerifyBlobOptions(t *testing.T) {
 		{
 			name: "no verification config returns nil",
 			setupModel: func() PackageResourceModel {
-				return NewTestPackageResourceModel()
+				model := NewTestPackageResourceModel()
+				model.SignatureVerification = types.ObjectNull(signatureVerificationAttrTypes)
+				return model
 			},
 			wantNil: true,
 		},
@@ -7462,9 +8312,13 @@ func TestPackageResource_GetEffectiveSignatureVerification(t *testing.T) {
 		expected   bool
 	}{
 		{
-			name:       "absent signature_verification block returns true",
-			setupModel: func() PackageResourceModel { return NewTestPackageResourceModel() },
-			expected:   true,
+			name: "absent signature_verification block returns true",
+			setupModel: func() PackageResourceModel {
+				model := NewTestPackageResourceModel()
+				model.SignatureVerification = types.ObjectNull(signatureVerificationAttrTypes)
+				return model
+			},
+			expected: true,
 		},
 		{
 			name: "signature_verification with enabled=true returns true",
@@ -7755,49 +8609,60 @@ func TestZarfOperationTimeout(t *testing.T) {
 	}
 }
 
-func TestPackageResource_Upsert_OptionalComponents(t *testing.T) {
+func TestPackageResource_Deploy_OptionalComponents(t *testing.T) {
 	tests := []struct {
 		name                  string
 		optionalComponents    *[]string // nil = null (component block path)
 		components            []ComponentModel
-		expectedFilteredNames []string
+		expectedDeployedNames []string
 	}{
 		{
-			name:                  "uses component block path with no selected optionals when optional_components is null",
+			name:                  "only required components when optional_components is null",
 			optionalComponents:    nil,
 			components:            []ComponentModel{},
-			expectedFilteredNames: []string{},
+			expectedDeployedNames: []string{"test-required-component-0", "test-required-component-1"},
 		},
 		{
-			name:                  "calls filter with no optional components when optional_components is empty",
+			name:                  "only required components when optional_components is empty",
 			optionalComponents:    &[]string{},
 			components:            []ComponentModel{},
-			expectedFilteredNames: []string{},
+			expectedDeployedNames: []string{"test-required-component-0", "test-required-component-1"},
 		},
 		{
-			name:                  "calls filter with the selected single optional component",
-			optionalComponents:    &[]string{"test-optional-non-default-component-0"},
-			components:            []ComponentModel{},
-			expectedFilteredNames: []string{"test-optional-non-default-component-0"},
+			name:               "selected optional component reaches deployment",
+			optionalComponents: &[]string{"test-optional-non-default-component-0"},
+			components:         []ComponentModel{},
+			expectedDeployedNames: []string{
+				"test-required-component-0", "test-required-component-1",
+				"test-optional-default-component-0", "test-optional-default-component-1",
+				"test-optional-non-default-component-0",
+			},
 		},
 		{
-			name:                  "calls filter with all selected optional components",
-			optionalComponents:    &[]string{"test-optional-non-default-component-0", "test-optional-non-default-component-1"},
-			components:            []ComponentModel{},
-			expectedFilteredNames: []string{"test-optional-non-default-component-0", "test-optional-non-default-component-1"},
+			name:               "all selected optional components reach deployment",
+			optionalComponents: &[]string{"test-optional-non-default-component-0", "test-optional-non-default-component-1"},
+			components:         []ComponentModel{},
+			expectedDeployedNames: []string{
+				"test-required-component-0", "test-required-component-1",
+				"test-optional-default-component-0", "test-optional-default-component-1",
+				"test-optional-non-default-component-0", "test-optional-non-default-component-1",
+			},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			validLoadPackageResult := newValidLoadPackageResult()
+			validLoadPackageResult := newValidLoadPackageResult(t)
 			mockPackager := &MockPackager{}
-			mockPackageComponentFilter := &MockPackageComponentFilter{}
-			mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(validLoadPackageResult.Layout, nil)
-			mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, nil)
-			mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
+			var deployedNames []string
+			mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).
+				Run(func(args mock.Arguments) {
+					for _, component := range args.Get(1).(*layout.PackageLayout).Definition().Components {
+						deployedNames = append(deployedNames, component.Name)
+					}
+				}).Return(packager.DeployResult{}, nil)
 
-			packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, nil).(*PackageResource)
+			packageResource := NewPackageResource(nil, mockPackager, nil, nil).(*PackageResource)
 
 			opts := []PackageResourceModelDataOption{WithComponents(tc.components)}
 			if tc.optionalComponents != nil {
@@ -7806,21 +8671,15 @@ func TestPackageResource_Upsert_OptionalComponents(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
-			_, err := packageResource.upsert(ctx, NewTestPackageResourceModel(opts...))
-			assert.NoError(t, err)
-
-			mockPackageComponentFilter.AssertCalled(t, "ForDeploy", mock.Anything)
-			for _, call := range mockPackageComponentFilter.Calls {
-				if call.Method == "ForDeploy" {
-					got, _ := call.Arguments[0].([]string)
-					assert.ElementsMatch(t, tc.expectedFilteredNames, got)
-				}
-			}
+			_, err := packageResource.upsertVerifiedPackage(ctx, NewTestPackageResourceModel(opts...), validLoadPackageResult.Layout)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tc.expectedDeployedNames, deployedNames)
+			mockPackager.AssertExpectations(t)
 		})
 	}
 }
 
-func TestPackageResource_Upsert_UnknownOptionalComponents(t *testing.T) {
+func TestPackageResource_Update_UnknownOptionalComponents(t *testing.T) {
 	mockPackager := &MockPackager{}
 	mockPackageComponentFilter := &MockPackageComponentFilter{}
 
@@ -7829,7 +8688,7 @@ func TestPackageResource_Upsert_UnknownOptionalComponents(t *testing.T) {
 		model.OptionalComponents = types.SetUnknown(types.StringType)
 	})
 
-	_, err := packageResource.upsert(testCtx(t), model)
+	_, err := packageResource.deployAsNewOrUpdate(testCtx(t), model, model, testPackageIdentity(""))
 	require.EqualError(t, err, "optional_components must be known before apply")
 	mockPackager.AssertNotCalled(t, "LoadPackage", mock.Anything, mock.Anything, mock.Anything)
 	mockPackageComponentFilter.AssertNotCalled(t, "ForDeploy", mock.Anything)
@@ -7837,14 +8696,11 @@ func TestPackageResource_Upsert_UnknownOptionalComponents(t *testing.T) {
 }
 
 func TestDeployedOptionalComponents(t *testing.T) {
-	boolTrue := true
-	boolFalse := false
-
-	pkgComponents := []v1alpha1.ZarfComponent{
-		{Name: "required-a", Required: &boolTrue},
-		{Name: "required-b", Required: &boolTrue},
-		{Name: "optional-nil-required", Required: nil},
-		{Name: "optional-false-required", Required: &boolFalse},
+	pkgComponents := []zarfAPI.Component{
+		{Name: "required-a", Optional: false},
+		{Name: "required-b", Optional: false},
+		{Name: "optional-nil-required", Optional: true},
+		{Name: "optional-false-required", Optional: true},
 	}
 
 	tests := []struct {
@@ -7902,22 +8758,18 @@ func TestDeployedOptionalComponents(t *testing.T) {
 }
 
 func TestRefreshOptionalComponentsFromDeployedPackage(t *testing.T) {
-	boolTrue := true
-	boolFalse := false
-
-	deployedPkg := zarfState.DeployedPackage{
+	deployedPkg := withPackageDefinition(zarfState.DeployedPackage{
 		DeployedComponents: []zarfState.DeployedComponent{
 			{Name: "required-a"},
 			{Name: "optional-nil-required"},
 		},
-		Data: v1alpha1.ZarfPackage{
-			Components: []v1alpha1.ZarfComponent{
-				{Name: "required-a", Required: &boolTrue},
-				{Name: "optional-nil-required", Required: nil},
-				{Name: "optional-false-required", Required: &boolFalse},
-			},
+	}, zarfAPI.Package{
+		Components: []zarfAPI.Component{
+			{Name: "required-a", Optional: false},
+			{Name: "optional-nil-required", Optional: true},
+			{Name: "optional-false-required", Optional: true},
 		},
-	}
+	})
 
 	t.Run("null current returns null unchanged", func(t *testing.T) {
 		current := types.SetNull(types.StringType)
@@ -7945,10 +8797,9 @@ func TestRefreshOptionalComponentsFromDeployedPackage(t *testing.T) {
 	})
 
 	t.Run("no deployed optionals returns empty set", func(t *testing.T) {
-		pkgNoOptionals := zarfState.DeployedPackage{
+		pkgNoOptionals := withPackageDefinition(zarfState.DeployedPackage{
 			DeployedComponents: []zarfState.DeployedComponent{{Name: "required-a"}},
-			Data:               v1alpha1.ZarfPackage{Components: []v1alpha1.ZarfComponent{{Name: "required-a", Required: &boolTrue}}},
-		}
+		}, zarfAPI.Package{Components: []zarfAPI.Component{{Name: "required-a", Optional: false}}})
 		current := types.SetValueMust(types.StringType, []attr.Value{})
 		result, diags := refreshOptionalComponentsFromDeployedPackage(pkgNoOptionals, current)
 		assert.False(t, diags.HasError())
@@ -8017,35 +8868,102 @@ func TestDeployedPackageStatus(t *testing.T) {
 	}
 }
 
+func TestDeployedPackageStatusLifecycleEvents(t *testing.T) {
+	tests := []struct {
+		name     string
+		events   []zarfState.PackageEvent
+		last     zarfState.ComponentEvent
+		expected string
+	}{
+		{
+			name:     "failed alpha success hook overrides successful component",
+			events:   []zarfState.PackageEvent{{Type: zarfState.EventTypeDeploy, Outcome: zarfState.EventOutcomeFailed}},
+			expected: "Failed",
+		},
+		{
+			name:     "unfinished deployment is not successful after final state write fails",
+			events:   []zarfState.PackageEvent{{Type: zarfState.EventTypeDeploy, Outcome: zarfState.EventOutcomeInProgress}},
+			expected: "Deploying",
+		},
+		{
+			name:     "failed partial removal overrides remaining successful components",
+			events:   []zarfState.PackageEvent{{Type: zarfState.EventTypeRemove, Outcome: zarfState.EventOutcomeFailed}},
+			expected: "Failed",
+		},
+		{
+			name:     "in progress removal uses existing unknown status",
+			events:   []zarfState.PackageEvent{{Type: zarfState.EventTypeRemove, Outcome: zarfState.EventOutcomeInProgress}},
+			expected: "Unknown",
+		},
+		{
+			name:     "cancelled deployment is unsuccessful",
+			events:   []zarfState.PackageEvent{{Type: zarfState.EventTypeDeploy, Outcome: zarfState.EventOutcomeCancelled}},
+			expected: "Failed",
+		},
+		{
+			name: "retry success supersedes previous failure",
+			events: []zarfState.PackageEvent{
+				{Type: zarfState.EventTypeDeploy, Outcome: zarfState.EventOutcomeFailed},
+				{Type: zarfState.EventTypeDeploy, Outcome: zarfState.EventOutcomeSucceeded},
+			},
+			expected: "Succeeded",
+		},
+		{
+			name:     "unknown outcome does not report success",
+			events:   []zarfState.PackageEvent{{Type: zarfState.EventTypeDeploy, Outcome: zarfState.EventOutcomeUnknown}},
+			expected: "Unknown",
+		},
+		{
+			name:     "component lifecycle failure overrides legacy success",
+			last:     zarfState.ComponentEvent{Type: zarfState.EventTypeDeploy, Outcome: zarfState.EventOutcomeFailed},
+			expected: "Failed",
+		},
+		{
+			name:     "component removal is not deployment success",
+			last:     zarfState.ComponentEvent{Type: zarfState.EventTypeRemove, Outcome: zarfState.EventOutcomeInProgress},
+			expected: "Unknown",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pkg := zarfState.DeployedPackage{
+				Events: tc.events,
+				DeployedComponents: []zarfState.DeployedComponent{{
+					Name: "app", Status: zarfState.ComponentStatusSucceeded, LastEvent: tc.last,
+				}},
+			}
+			assert.Equal(t, tc.expected, deployedPackageStatus(pkg))
+		})
+	}
+}
+
 func TestPopulateStateFromDeployedPackage(t *testing.T) {
-	boolFalse := false
 	data := NewTestPackageResourceModel(
 		WithOptionalComponents([]string{"old-optional"}),
 	)
-	pkg := zarfState.DeployedPackage{
+	pkg := withPackageDefinition(zarfState.DeployedPackage{
 		Name:              "deployed-package",
 		Digest:            "sha256:abc123",
 		Generation:        7,
 		NamespaceOverride: "custom-namespace",
-		Data: v1alpha1.ZarfPackage{
-			Kind: v1alpha1.ZarfPackageConfig,
-			Metadata: v1alpha1.ZarfMetadata{
-				Name:         "deployed-package",
-				Description:  "deployed description",
-				Version:      "2.0.0",
-				Architecture: "arm64",
-			},
-			Components: []v1alpha1.ZarfComponent{
-				{Name: "required", Required: &boolFalse},
-			},
-		},
 		DeployedComponents: []zarfState.DeployedComponent{
 			{Name: "required", Status: zarfState.ComponentStatusSucceeded},
 		},
 		ConnectStrings: zarfState.ConnectStrings{
 			"service": {Description: "service description"},
 		},
-	}
+	}, zarfAPI.Package{
+		Kind: zarfAPI.ZarfPackageConfig,
+		Metadata: zarfAPI.PackageMetadata{
+			Name:         "deployed-package",
+			Description:  "deployed description",
+			Version:      "2.0.0",
+			Architecture: "arm64",
+		},
+		Components: []zarfAPI.Component{
+			{Name: "required", Optional: true},
+		},
+	})
 
 	diags := populateStateFromDeployedPackage(&data, pkg)
 	require.False(t, diags.HasError(), "populate state diagnostics: %v", diags)
@@ -8078,13 +8996,9 @@ func TestPopulateStateFromDeployedPackage(t *testing.T) {
 
 func TestPopulateStateFromDeployedPackageMissingDigestClearsLegacySourceDigest(t *testing.T) {
 	data := NewTestPackageResourceModel(WithSourceDigest("sha256:planned"))
-	pkg := zarfState.DeployedPackage{
-		Name: "legacy-package",
-		Data: v1alpha1.ZarfPackage{Metadata: v1alpha1.ZarfMetadata{
-			Name:         "legacy-package",
-			Architecture: runtime.GOARCH,
-		}},
-	}
+	pkg := withPackageDefinition(zarfState.DeployedPackage{Name: "legacy-package"}, zarfAPI.Package{
+		Metadata: zarfAPI.PackageMetadata{Name: "legacy-package", Architecture: runtime.GOARCH},
+	})
 
 	diags := populateStateFromDeployedPackage(&data, pkg)
 
@@ -8178,13 +9092,12 @@ func TestPackageResource_Schema_ComponentBlocksDeprecated(t *testing.T) {
 	assert.Equal(t, componentOverrideBlockDeprecationMessage, overrideBlock.DeprecationMessage)
 }
 
-func TestPackageResource_Upsert_ZarfReceivesRemainingBudget(t *testing.T) {
-	packageLayout := newValidLoadPackageResult().Layout
+func TestPackageResource_Deploy_ZarfReceivesRemainingBudget(t *testing.T) {
+	packageLayout := newValidLoadPackageResult(t).Layout
 
 	t.Run("operationTimeout is remaining budget not fixed 15m", func(t *testing.T) {
 		mockPackager := &MockPackager{}
 		mockPackageComponentFilter := &MockPackageComponentFilter{}
-		mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil)
 		mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, nil)
 		mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
 
@@ -8194,7 +9107,7 @@ func TestPackageResource_Upsert_ZarfReceivesRemainingBudget(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), lifecycleBudget)
 		defer cancel()
 
-		_, err := packageResource.upsert(ctx, NewTestPackageResourceModel())
+		_, err := packageResource.upsertVerifiedPackage(ctx, NewTestPackageResourceModel(), packageLayout)
 		require.NoError(t, err)
 
 		for _, call := range mockPackager.Calls {
@@ -8212,7 +9125,6 @@ func TestPackageResource_Upsert_ZarfReceivesRemainingBudget(t *testing.T) {
 	t.Run("exhausted budget before upsert returns error", func(t *testing.T) {
 		mockPackager := &MockPackager{}
 		mockPackageComponentFilter := &MockPackageComponentFilter{}
-		mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil)
 		mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
 
 		packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, nil).(*PackageResource)
@@ -8220,7 +9132,7 @@ func TestPackageResource_Upsert_ZarfReceivesRemainingBudget(t *testing.T) {
 		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 		defer cancel()
 
-		_, err := packageResource.upsert(ctx, NewTestPackageResourceModel())
+		_, err := packageResource.upsertVerifiedPackage(ctx, NewTestPackageResourceModel(), packageLayout)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "insufficient time remaining")
 		mockPackager.AssertNotCalled(t, "Deploy")
@@ -8234,7 +9146,8 @@ func TestRemoveComponents_ZarfReceivesRemainingBudget(t *testing.T) {
 		mockCluster := &MockCluster{}
 		cluster := zarfCluster.Cluster{}
 		mockCluster.On("NewWithWait", mock.Anything).Return(&cluster, nil)
-		mockPackager.On("GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(v1alpha1.ZarfPackage{}, nil)
+		mockPackager.On("GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+			Return(zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{Name: "test-package"}}, nil)
 		mockPackager.On("Remove", mock.Anything, mock.Anything, mock.Anything).Return(nil)
 		mockPackageComponentFilter.On("ForRemove", mock.Anything).Return(mock.Anything)
 
@@ -8244,7 +9157,9 @@ func TestRemoveComponents_ZarfReceivesRemainingBudget(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), lifecycleBudget)
 		defer cancel()
 
-		err := packageResource.removeComponents(ctx, NewTestPackageResourceModel(), []string{"component-a"})
+		err := packageResource.removeComponents(ctx, NewTestPackageResourceModel(), []string{"component-a"}, testPackageIdentity(""), zarfAPI.Package{
+			Metadata: zarfAPI.PackageMetadata{Name: "test-package"}, Components: []zarfAPI.Component{{Name: "component-a", Optional: true}},
+		})
 		require.NoError(t, err)
 
 		for _, call := range mockPackager.Calls {
@@ -8260,13 +9175,14 @@ func TestRemoveComponents_ZarfReceivesRemainingBudget(t *testing.T) {
 	})
 
 	t.Run("deploy budget recalculates after removal", func(t *testing.T) {
-		packageLayout := newValidLoadPackageResult().Layout
+		packageLayout := newValidLoadPackageResult(t).Layout
 		mockPackager := &MockPackager{}
 		mockPackageComponentFilter := &MockPackageComponentFilter{}
 		mockCluster := &MockCluster{}
 		cluster := zarfCluster.Cluster{}
 		mockCluster.On("NewWithWait", mock.Anything).Return(&cluster, nil)
-		mockPackager.On("GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(v1alpha1.ZarfPackage{}, nil)
+		mockPackager.On("GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+			Return(zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{Name: "test-package"}}, nil)
 		// Sleep during Remove to consume real budget, proving Deploy recalculates from the shared deadline.
 		mockPackager.On("Remove", mock.Anything, mock.Anything, mock.Anything).
 			Run(func(_ mock.Arguments) { time.Sleep(50 * time.Millisecond) }).
@@ -8283,11 +9199,15 @@ func TestRemoveComponents_ZarfReceivesRemainingBudget(t *testing.T) {
 			NewTestComponentModel("component-a"),
 		}))
 		newPlan := NewTestPackageResourceModel()
+		identity := deployedPackageIdentity{
+			ID: "test-package", Name: "test-package",
+			Package: withPackageDefinition(zarfState.DeployedPackage{Name: "test-package"}, zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{Name: "test-package"}}),
+		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 
-		_, err := packageResource.deployAsNewOrUpdate(ctx, newPlan, oldPlan)
+		_, err := packageResource.deployAsNewOrUpdate(ctx, newPlan, oldPlan, identity)
 		require.NoError(t, err)
 
 		var removeTimeout, deployTimeout time.Duration
@@ -8391,16 +9311,12 @@ func TestDelete_LoadsNamespacedPackageFromClusterAndDoesNotSetRemoteOptions(t *t
 	mockPackager := &MockPackager{}
 	mockFilter := &MockPackageComponentFilter{}
 
-	mockCluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{}, nil)
-	mockFilter.On("ForRemove", []string{}).Return(mock.Anything)
-	mockPackager.On("GetPackageFromSourceOrCluster",
-		mock.Anything, mock.Anything, "test-pkg", "package-namespace", mock.Anything).
-		Run(func(args mock.Arguments) {
-			loadOpts := args.Get(4).(zarfPackager.LoadOptions)
-			assert.False(t, loadOpts.PlainHTTP)
-			assert.False(t, loadOpts.InsecureSkipTLSVerify)
-		}).
-		Return(v1alpha1.ZarfPackage{}, nil)
+	deployedPackage := withPackageDefinition(zarfState.DeployedPackage{
+		Name:              "test-pkg",
+		NamespaceOverride: "package-namespace",
+	}, zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{Name: "test-pkg"}})
+	cluster := &zarfCluster.Cluster{Clientset: fake.NewSimpleClientset(newPackageStateSecret(t, deployedPackage))}
+	mockCluster.On("NewWithWait", mock.Anything).Return(cluster, nil).Twice()
 	mockPackager.On("Remove", mock.Anything, mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) {
 			removeOpts := args.Get(2).(zarfPackager.RemoveOptions)
@@ -8429,6 +9345,7 @@ func TestDelete_LoadsNamespacedPackageFromClusterAndDoesNotSetRemoteOptions(t *t
 	assertLogEntry(t, entries, "package completed", nil)
 	assertNoLogEntry(t, entries, "package failed")
 	mockPackager.AssertExpectations(t)
+	mockFilter.AssertNotCalled(t, "ForRemove", mock.Anything)
 }
 
 // TestDelete_ZarfHandoffUsesRemainingBudget verifies that RemoveOptions.Timeout is
@@ -8438,11 +9355,9 @@ func TestDelete_ZarfHandoffUsesRemainingBudget(t *testing.T) {
 	mockPackager := &MockPackager{}
 	mockFilter := &MockPackageComponentFilter{}
 
-	mockCluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{}, nil)
-	mockFilter.On("ForRemove", mock.Anything).Return(mock.Anything)
-	mockPackager.On("GetPackageFromSourceOrCluster",
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(v1alpha1.ZarfPackage{}, nil)
+	deployedPackage := withPackageDefinition(zarfState.DeployedPackage{Name: "test-pkg"}, zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{Name: "test-pkg"}})
+	cluster := &zarfCluster.Cluster{Clientset: fake.NewSimpleClientset(newPackageStateSecret(t, deployedPackage))}
+	mockCluster.On("NewWithWait", mock.Anything).Return(cluster, nil).Twice()
 	mockPackager.On("Remove", mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
 	r := NewPackageResource(nil, mockPackager, mockFilter, mockCluster).(*PackageResource)
@@ -8465,6 +9380,7 @@ func TestDelete_ZarfHandoffUsesRemainingBudget(t *testing.T) {
 				"Zarf timeout must be close to the full remaining lifecycle budget")
 		}
 	}
+	mockFilter.AssertNotCalled(t, "ForRemove", mock.Anything)
 }
 
 func TestDelete_ExhaustedBudgetSkipsPackageRemoval(t *testing.T) {
@@ -8472,12 +9388,12 @@ func TestDelete_ExhaustedBudgetSkipsPackageRemoval(t *testing.T) {
 	mockPackager := &MockPackager{}
 	mockFilter := &MockPackageComponentFilter{}
 
-	mockCluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{}, nil)
-	mockFilter.On("ForRemove", mock.Anything).Return(mock.Anything)
-	mockPackager.On("GetPackageFromSourceOrCluster",
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+	deployedPackage := withPackageDefinition(zarfState.DeployedPackage{Name: "test-pkg"}, zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{Name: "test-pkg"}})
+	cluster := &zarfCluster.Cluster{Clientset: fake.NewSimpleClientset(newPackageStateSecret(t, deployedPackage))}
+	mockCluster.On("NewWithWait", mock.Anything).Return(cluster, nil).Once()
+	mockCluster.On("NewWithWait", mock.Anything).
 		Run(func(args mock.Arguments) { <-args.Get(0).(context.Context).Done() }).
-		Return(v1alpha1.ZarfPackage{}, nil)
+		Return(cluster, nil).Once()
 
 	r := NewPackageResource(nil, mockPackager, mockFilter, mockCluster).(*PackageResource)
 	model := NewTestPackageResourceModel(WithTimeout("10ms"), WithDeployedState())
@@ -8528,4 +9444,450 @@ func TestRead_DirectDeadlinePropagatedToCluster(t *testing.T) {
 	assert.Greater(t, remaining.Seconds(), (9 * time.Minute).Seconds(),
 		"Read cluster context must carry the full readTimeout, not a 5m sub-cap")
 	assert.LessOrEqual(t, remaining.Seconds(), (10*time.Minute + 5*time.Second).Seconds())
+}
+
+func TestPackageResource_ReadVerifiesIdentityBeforeWritingState(t *testing.T) {
+	stateModel := NewTestPackageResourceModel(WithDeployedState())
+	canonical := withPackageDefinition(zarfState.DeployedPackage{
+		Name: "test-pkg",
+	}, zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{
+		Name:        "test-pkg",
+		Description: "refreshed description",
+		Version:     "2.0.0",
+	}})
+
+	tests := []struct {
+		name       string
+		pkg        *zarfState.DeployedPackage
+		clusterErr error
+		wantError  bool
+		wantAbsent bool
+	}{
+		{name: "canonical refresh", pkg: &canonical},
+		{name: "metadata mismatch", pkg: func() *zarfState.DeployedPackage { p := withPackageMetadataName(canonical, "other"); return &p }(), wantError: true},
+		{name: "cluster error", clusterErr: errors.New("sentinel-cluster-error"), wantError: true},
+		{name: "confirmed absence", wantAbsent: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clientset := fake.NewSimpleClientset()
+			if tc.pkg != nil {
+				_, err := clientset.CoreV1().Secrets(zarfState.ZarfNamespaceName).Create(context.Background(), newPackageStateSecret(t, *tc.pkg), metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+			cluster := &MockCluster{}
+			if tc.clusterErr != nil {
+				cluster.On("NewWithWait", mock.Anything).Return((*zarfCluster.Cluster)(nil), tc.clusterErr).Once()
+			} else {
+				cluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{Clientset: clientset}, nil).Once()
+			}
+			packageResource := NewPackageResource(nil, nil, nil, cluster).(*PackageResource)
+			state := buildTestState(t, packageResource, stateModel)
+			resp := resource.ReadResponse{State: tfsdk.State{Schema: state.Schema}}
+
+			packageResource.Read(context.Background(), resource.ReadRequest{State: state}, &resp)
+
+			assert.Equal(t, tc.wantError, resp.Diagnostics.HasError())
+			if tc.wantError || tc.wantAbsent {
+				assert.True(t, resp.State.Raw.IsNull(), "Read must not write state after an identity error or confirmed absence")
+				return
+			}
+			refreshed := requirePackageState(t, resp.State)
+			assert.Equal(t, "test-pkg", refreshed.Name.ValueString())
+			assert.Equal(t, "2.0.0", refreshed.Version.ValueString())
+		})
+	}
+}
+
+func TestPackageResource_ReadRefreshesProvisionalAliasWithoutSourceAccess(t *testing.T) {
+	alias := withPackageDefinition(zarfState.DeployedPackage{
+		Name:              "test-pkg-alias",
+		NamespaceOverride: "team-a",
+	}, zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{Name: "test-pkg-alias", Version: "2.0.0"}})
+	cluster := &MockCluster{}
+	cluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{Clientset: fake.NewSimpleClientset(newPackageStateSecret(t, alias))}, nil).Once()
+	packageResource := NewPackageResource(nil, nil, nil, cluster).(*PackageResource)
+	stateModel := NewTestPackageResourceModel(WithDeployedState(), WithNamespace(alias.NamespaceOverride))
+	stateModel.ID = types.StringValue(computePackageID(alias.NamespaceOverride, alias.Name))
+	stateModel.Name = types.StringValue(alias.Name)
+	state := buildTestState(t, packageResource, stateModel)
+	resp := resource.ReadResponse{State: tfsdk.State{Schema: state.Schema}}
+
+	packageResource.Read(context.Background(), resource.ReadRequest{State: state}, &resp)
+
+	require.False(t, resp.Diagnostics.HasError(), "read diagnostics: %v", resp.Diagnostics)
+	refreshed := requirePackageState(t, resp.State)
+	assert.Equal(t, alias.Name, refreshed.Name.ValueString())
+	assert.Equal(t, alias.NamespaceOverride, refreshed.Namespace.ValueString())
+}
+
+func TestPackageResource_DeleteRemovesVerifiedAliasWithoutSourceAccess(t *testing.T) {
+	alias := withPackageDefinition(zarfState.DeployedPackage{
+		Name:              "test-pkg-alias",
+		NamespaceOverride: "team-a",
+	}, zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{
+		Name: "test-pkg-alias",
+	}})
+	cluster := &MockCluster{}
+	client := &zarfCluster.Cluster{Clientset: fake.NewSimpleClientset(newPackageStateSecret(t, alias))}
+	cluster.On("NewWithWait", mock.Anything).Return(client, nil).Twice()
+	packager := &MockPackager{}
+	packager.On("Remove", mock.Anything, mock.MatchedBy(func(pkg zarfAPI.Package) bool {
+		return pkg.Metadata.Name == alias.Name
+	}), mock.MatchedBy(func(opts zarfPackager.RemoveOptions) bool {
+		return opts.NamespaceOverride == alias.NamespaceOverride
+	})).Return(nil).Once()
+	packageResource := NewPackageResource(nil, packager, nil, cluster).(*PackageResource)
+	stateModel := NewTestPackageResourceModel(WithDeployedState(), WithNamespace(alias.NamespaceOverride))
+	stateModel.ID = types.StringValue(computePackageID(alias.NamespaceOverride, alias.Name))
+	stateModel.Name = types.StringValue(alias.Name)
+	state := buildTestState(t, packageResource, stateModel)
+
+	var resp resource.DeleteResponse
+	packageResource.Delete(context.Background(), resource.DeleteRequest{State: state}, &resp)
+
+	require.False(t, resp.Diagnostics.HasError(), "delete diagnostics: %v", resp.Diagnostics)
+	packager.AssertExpectations(t)
+	packager.AssertNotCalled(t, "LoadPackage", mock.Anything, mock.Anything, mock.Anything)
+	packager.AssertNotCalled(t, "GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+}
+
+func TestPackageResource_DeleteAlreadyAbsentSucceedsWithoutRemove(t *testing.T) {
+	cluster := &MockCluster{}
+	cluster.On("NewWithWait", mock.Anything).Return(newFakeCluster(), nil).Once()
+	packager := &MockPackager{}
+	packageResource := NewPackageResource(nil, packager, nil, cluster).(*PackageResource)
+	state := buildTestState(t, packageResource, NewTestPackageResourceModel(WithDeployedState()))
+
+	var resp resource.DeleteResponse
+	packageResource.Delete(context.Background(), resource.DeleteRequest{State: state}, &resp)
+
+	require.False(t, resp.Diagnostics.HasError(), "delete diagnostics: %v", resp.Diagnostics)
+	packager.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
+	cluster.AssertExpectations(t)
+}
+
+func betaLifecycleTestPackage() zarfAPI.Package {
+	return zarfAPI.Package{
+		APIVersion: v1beta1.APIVersion,
+		Kind:       zarfAPI.ZarfPackageConfig,
+		Metadata:   zarfAPI.PackageMetadata{Name: "beta-package"},
+		Components: []zarfAPI.Component{
+			{Name: "required"},
+			{Name: "optional", Optional: true},
+			{Name: "unselected", Optional: true},
+		},
+	}
+}
+
+func TestPackageResource_BetaVariablesAreRejectedDuringPlanning(t *testing.T) {
+	variable := VariableModel{Name: types.StringValue("EXAMPLE"), Value: types.StringValue("value")}
+	tests := map[string]PackageResourceModelDataOption{
+		"vars":           WithVars([]VariableModel{variable}),
+		"sensitive_vars": WithSensitiveVars([]VariableModel{variable}),
+	}
+
+	for name, option := range tests {
+		t.Run(name, func(t *testing.T) {
+			pkgLayout := newTestPackageLayout(t, betaLifecycleTestPackage())
+			packager := &MockPackager{}
+			packager.On("PackageDigest", mock.Anything, mock.Anything, mock.Anything).Return(testDigestA, nil).Once()
+			packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(pkgLayout, nil).Once()
+			r := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: true}, packager, nil, nil).(*PackageResource)
+			model := newCreateLifecycleModel(option)
+			plan := buildTestPlan(t, r, model)
+			resp := resource.ModifyPlanResponse{Plan: plan}
+
+			r.ModifyPlan(context.Background(), resource.ModifyPlanRequest{
+				Config: buildTestConfig(t, r, model),
+				Plan:   plan,
+			}, &resp)
+
+			require.True(t, resp.Diagnostics.HasError())
+			detail := resp.Diagnostics.Errors()[0].Detail()
+			require.Contains(t, detail, "These inputs would not be applied")
+			require.Contains(t, detail, "Remove them and configure values or sensitive_values using the package's documented values interface")
+			require.Contains(t, detail, name)
+			packager.AssertExpectations(t)
+		})
+	}
+}
+
+func TestPackageResource_BetaVariablesAreRejectedBeforeDeployment(t *testing.T) {
+	pkgLayout := newTestPackageLayout(t, betaLifecycleTestPackage())
+	packager := &MockPackager{}
+	r := NewPackageResource(&udsProviderConfig{}, packager, nil, nil).(*PackageResource)
+	model := newCreateLifecycleModel(WithVars([]VariableModel{{
+		Name:  types.StringValue("EXAMPLE"),
+		Value: types.StringValue("value"),
+	}}))
+
+	_, err := r.upsertVerifiedPackage(testCtx(t), model, pkgLayout)
+
+	require.ErrorContains(t, err, "Zarf v1beta1 packages do not support vars")
+	var deploymentErr *deploymentAttemptedError
+	assert.False(t, errors.As(err, &deploymentErr))
+	packager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
+}
+
+func TestValidatePackageVariablesAllowsAlphaVariables(t *testing.T) {
+	model := newCreateLifecycleModel(WithVars([]VariableModel{{
+		Name:  types.StringValue("EXAMPLE"),
+		Value: types.StringValue("value"),
+	}}))
+
+	require.NoError(t, validatePackageVariables(model, zarfAPI.Package{}))
+}
+
+func TestPackageResource_BetaPlanningAndComponentSelection(t *testing.T) {
+	pkg := betaLifecycleTestPackage()
+	pkgLayout := newTestPackageLayout(t, pkg)
+	packager := &MockPackager{}
+	packager.On("PackageDigest", mock.Anything, mock.Anything, mock.Anything).Return(testDigestA, nil).Once()
+	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(pkgLayout, nil).Once()
+	r := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: true}, packager, nil, nil).(*PackageResource)
+	model := newCreateLifecycleModel(WithOptionalComponents([]string{"optional"}))
+	plan := buildTestPlan(t, r, model)
+	resp := resource.ModifyPlanResponse{Plan: plan}
+
+	r.ModifyPlan(context.Background(), resource.ModifyPlanRequest{
+		Config: buildTestConfig(t, r, model),
+		Plan:   plan,
+	}, &resp)
+
+	require.False(t, resp.Diagnostics.HasError(), "plan diagnostics: %v", resp.Diagnostics)
+	var planned PackageResourceModel
+	resp.Diagnostics.Append(resp.Plan.Get(context.Background(), &planned)...)
+	require.False(t, resp.Diagnostics.HasError(), "plan decode diagnostics: %v", resp.Diagnostics)
+	require.Equal(t, []string{"optional"}, mustStringSetElements(t, planned.OptionalComponents))
+	selected, err := udsPackager.NewPackageComponentFilter().ForDeploy([]string{"optional"}).Apply(pkg)
+	require.NoError(t, err)
+	require.Equal(t, []zarfAPI.Component{pkg.Components[0], pkg.Components[1]}, selected)
+	packager.AssertExpectations(t)
+}
+
+func TestPackageResource_BetaCreateAndRead(t *testing.T) {
+	pkg := betaLifecycleTestPackage()
+	pkg.Metadata.Version = "1.0.0"
+	pkgLayout := newTestPackageLayout(t, pkg)
+	deployed := newLifecycleDeployedPackage(t, pkgLayout,
+		zarfState.DeployedComponent{Name: "required", Status: zarfState.ComponentStatusSucceeded},
+		zarfState.DeployedComponent{Name: "optional", Status: zarfState.ComponentStatusSucceeded},
+	)
+	deployed.Generation = 1
+	clientset := fake.NewSimpleClientset()
+	cluster := &MockCluster{}
+	cluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{Clientset: clientset}, nil).Times(3)
+	packager := &MockPackager{}
+	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(pkgLayout, nil).Once()
+	packager.On("Deploy", mock.Anything, pkgLayout, mock.Anything).Run(func(args mock.Arguments) {
+		definition := args.Get(1).(*layout.PackageLayout).Definition()
+		require.Equal(t, v1beta1.APIVersion, definition.GetAPIVersion())
+		require.Equal(t, []zarfAPI.Component{pkg.Components[0], pkg.Components[1]}, definition.Components)
+		_, err := clientset.CoreV1().Secrets(zarfState.ZarfNamespaceName).Create(
+			context.Background(), newPackageStateSecret(t, deployed), metav1.CreateOptions{})
+		require.NoError(t, err)
+	}).Return(zarfPackager.DeployResult{DeployedComponents: deployed.DeployedComponents}, nil).Once()
+	r := NewPackageResource(nil, packager, nil, cluster).(*PackageResource)
+
+	createResp := runCreateLifecycleTest(t, r, newCreateLifecycleModel(WithOptionalComponents([]string{"optional"})))
+	require.False(t, createResp.Diagnostics.HasError(), "create diagnostics: %v", createResp.Diagnostics)
+	created := requirePackageState(t, createResp.State)
+	require.Equal(t, []string{"optional"}, mustStringSetElements(t, created.OptionalComponents))
+
+	readResp := resource.ReadResponse{State: createResp.State}
+	r.Read(context.Background(), resource.ReadRequest{State: createResp.State}, &readResp)
+	require.False(t, readResp.Diagnostics.HasError(), "read diagnostics: %v", readResp.Diagnostics)
+	refreshed := requirePackageState(t, readResp.State)
+	require.Equal(t, []string{"optional"}, mustStringSetElements(t, refreshed.OptionalComponents))
+	packager.AssertExpectations(t)
+	cluster.AssertExpectations(t)
+}
+
+func TestPackageResource_BetaUpdateUsesPlannedDefinitionAndValues(t *testing.T) {
+	pkg := betaLifecycleTestPackage()
+	canonicalLayout := newTestPackageLayout(t, pkg)
+	updateLayout := newTestPackageLayout(t, pkg)
+	plannedValues := zarfValue.Values{"release": "new", "token": "new-secret"}
+	existing := newLifecycleDeployedPackage(t, canonicalLayout,
+		zarfState.DeployedComponent{Name: "required"},
+		zarfState.DeployedComponent{Name: "optional"},
+	)
+	updated := newLifecycleDeployedPackage(t, updateLayout,
+		zarfState.DeployedComponent{Name: "required", Status: zarfState.ComponentStatusSucceeded},
+	)
+	updated.Generation = 2
+	clientset := fake.NewSimpleClientset(newPackageStateSecret(t, existing))
+	cluster := &MockCluster{}
+	cluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{Clientset: clientset}, nil).Times(3)
+	packager := &MockPackager{}
+	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(canonicalLayout, nil).Once()
+	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(updateLayout, nil).Once()
+	packager.On("Remove", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		definition := args.Get(1).(zarfAPI.Package)
+		opts := args.Get(2).(zarfPackager.RemoveOptions)
+		require.Equal(t, v1beta1.APIVersion, definition.GetAPIVersion())
+		require.Equal(t, []zarfAPI.Component{pkg.Components[1]}, definition.Components)
+		require.Equal(t, plannedValues, opts.Values)
+	}).Return(nil).Once()
+	packager.On("Deploy", mock.Anything, updateLayout, mock.Anything).Run(func(args mock.Arguments) {
+		definition := args.Get(1).(*layout.PackageLayout).Definition()
+		opts := args.Get(2).(zarfPackager.DeployOptions)
+		require.Equal(t, v1beta1.APIVersion, definition.GetAPIVersion())
+		require.Equal(t, []zarfAPI.Component{pkg.Components[0]}, definition.Components)
+		require.Equal(t, plannedValues, opts.Values)
+		require.NoError(t, clientset.CoreV1().Secrets(zarfState.ZarfNamespaceName).Delete(
+			context.Background(), existing.GetSecretName(), metav1.DeleteOptions{}))
+		_, err := clientset.CoreV1().Secrets(zarfState.ZarfNamespaceName).Create(
+			context.Background(), newPackageStateSecret(t, updated), metav1.CreateOptions{})
+		require.NoError(t, err)
+	}).Return(zarfPackager.DeployResult{}, nil).Once()
+	r := NewPackageResource(nil, packager, nil, cluster).(*PackageResource)
+	state := NewTestPackageResourceModel(
+		WithDeployedState(),
+		WithOptionalComponents([]string{"optional"}),
+		WithValues(testDynamicStringValues(map[string]string{"release": "old"})),
+		WithSensitiveValues(testDynamicStringValues(map[string]string{"token": "old-secret"})),
+	)
+	state.ID = types.StringValue(pkg.Metadata.Name)
+	state.Name = types.StringValue(pkg.Metadata.Name)
+	plan := state
+	WithOptionalComponents([]string{})(&plan)
+	WithValues(testDynamicStringValues(map[string]string{"release": "new"}))(&plan)
+	WithSensitiveValues(testDynamicStringValues(map[string]string{"token": "new-secret"}))(&plan)
+
+	resp := runUpdateLifecycleTest(t, r, plan, state)
+	require.False(t, resp.Diagnostics.HasError(), "update diagnostics: %v", resp.Diagnostics)
+	result := requirePackageState(t, resp.State)
+	require.Empty(t, mustStringSetElements(t, result.OptionalComponents))
+	require.True(t, result.Values.Equal(plan.Values))
+	require.True(t, result.SensitiveValues.Equal(plan.SensitiveValues))
+	packager.AssertExpectations(t)
+	cluster.AssertExpectations(t)
+}
+
+func TestPackageResource_DeletePreservesDeployedBetaDefinition(t *testing.T) {
+	definition := zarfAPI.Package{
+		APIVersion: v1beta1.APIVersion,
+		Kind:       zarfAPI.ZarfPackageConfig,
+		Metadata:   zarfAPI.PackageMetadata{Name: "test-pkg"},
+		Components: []zarfAPI.Component{{
+			Name: "cleanup",
+			Actions: zarfAPI.ComponentActions{OnRemove: zarfAPI.ActionSet{Before: []zarfAPI.Action{{
+				Cmd:              "cleanup",
+				EnableTemplating: true,
+				SetValues:        []zarfAPI.SetValue{{Key: "cleanup.done", Type: zarfAPI.SetValueString}},
+			}}}},
+		}},
+	}
+	deployed := zarfState.DeployedPackage{Name: definition.Metadata.Name}
+	require.NoError(t, deployed.SetPackageDefinition(definition))
+	client := &zarfCluster.Cluster{Clientset: fake.NewSimpleClientset(newPackageStateSecret(t, deployed))}
+	cluster := &MockCluster{}
+	cluster.On("NewWithWait", mock.Anything).Return(client, nil).Twice()
+	packager := &MockPackager{}
+	packager.On("Remove", mock.Anything, mock.MatchedBy(func(pkg zarfAPI.Package) bool {
+		return pkg.GetAPIVersion() == v1beta1.APIVersion &&
+			len(pkg.Components) == 1 &&
+			len(pkg.Components[0].Actions.OnRemove.Before) == 1 &&
+			pkg.Components[0].Actions.OnRemove.Before[0].EnableTemplating &&
+			len(pkg.Components[0].Actions.OnRemove.Before[0].SetValues) == 1
+	}), mock.Anything).Run(func(args mock.Arguments) {
+		opts := args.Get(2).(zarfPackager.RemoveOptions)
+		require.Equal(t, zarfValue.Values{"domain": "example.test", "token": "secret"}, opts.Values)
+	}).Return(nil).Once()
+	r := NewPackageResource(nil, packager, nil, cluster).(*PackageResource)
+	state := buildTestState(t, r, NewTestPackageResourceModel(
+		WithDeployedState(),
+		WithValues(testDynamicStringValues(map[string]string{"domain": "example.test"})),
+		WithSensitiveValues(testDynamicStringValues(map[string]string{"token": "secret"})),
+	))
+	var resp resource.DeleteResponse
+	r.Delete(context.Background(), resource.DeleteRequest{State: state}, &resp)
+	require.False(t, resp.Diagnostics.HasError(), "%v", resp.Diagnostics)
+	packager.AssertExpectations(t)
+}
+
+func TestPackageResource_DeleteRejectsUnknownValuesBeforeRemove(t *testing.T) {
+	definition := zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{Name: "test-pkg"}}
+	deployed := withPackageDefinition(zarfState.DeployedPackage{Name: definition.Metadata.Name}, definition)
+	client := &zarfCluster.Cluster{Clientset: fake.NewSimpleClientset(newPackageStateSecret(t, deployed))}
+	cluster := &MockCluster{}
+	cluster.On("NewWithWait", mock.Anything).Return(client, nil).Once()
+	packager := &MockPackager{}
+	r := NewPackageResource(nil, packager, nil, cluster).(*PackageResource)
+	state := buildTestState(t, r, NewTestPackageResourceModel(WithDeployedState(), WithValues(types.DynamicUnknown())))
+
+	var resp resource.DeleteResponse
+	r.Delete(context.Background(), resource.DeleteRequest{State: state}, &resp)
+
+	require.True(t, resp.Diagnostics.HasError())
+	assert.Contains(t, resp.Diagnostics.Errors()[0].Detail(), "invalid package values for removal: values must be known")
+	packager.AssertNotCalled(t, "Remove")
+	cluster.AssertExpectations(t)
+}
+
+func TestPackageResource_DeleteLookupAndIdentityFailuresBlockRemoval(t *testing.T) {
+	canonical := withPackageDefinition(zarfState.DeployedPackage{
+		Name: "test-pkg",
+	}, zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{Name: "test-pkg"}})
+	tests := []struct {
+		name       string
+		pkg        zarfState.DeployedPackage
+		clusterErr error
+	}{
+		{name: "returned name mismatch", pkg: func() zarfState.DeployedPackage { p := canonical; p.Name = "other"; return p }()},
+		{name: "returned namespace mismatch", pkg: func() zarfState.DeployedPackage { p := canonical; p.NamespaceOverride = "other"; return p }()},
+		{name: "returned metadata mismatch", pkg: withPackageMetadataName(canonical, "other")},
+		{name: "unreadable versioned definition", pkg: func() zarfState.DeployedPackage {
+			p := canonical
+			p.PackageData = map[string]json.RawMessage{v1beta1.APIVersion: json.RawMessage(`"sentinel-cluster-secret"`)}
+			return p
+		}()},
+		{name: "cluster lookup failure", clusterErr: errors.New("sentinel-cluster-secret")},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := &MockCluster{}
+			if tc.clusterErr != nil {
+				cluster.On("NewWithWait", mock.Anything).Return((*zarfCluster.Cluster)(nil), tc.clusterErr).Once()
+			} else {
+				secret := newPackageStateSecret(t, tc.pkg)
+				secret.Name = canonical.GetSecretName()
+				cluster.On("NewWithWait", mock.Anything).Return(&zarfCluster.Cluster{Clientset: fake.NewSimpleClientset(secret)}, nil).Once()
+			}
+			packager := &MockPackager{}
+			packageResource := NewPackageResource(nil, packager, nil, cluster).(*PackageResource)
+			state := buildTestState(t, packageResource, NewTestPackageResourceModel(WithDeployedState()))
+
+			var resp resource.DeleteResponse
+			packageResource.Delete(context.Background(), resource.DeleteRequest{State: state}, &resp)
+
+			require.True(t, resp.Diagnostics.HasError())
+			assert.NotContains(t, resp.Diagnostics.Errors()[0].Detail(), "sentinel-cluster-secret")
+			packager.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
+		})
+	}
+}
+
+func TestPackageResource_DeleteRemoveFailureIsRetriable(t *testing.T) {
+	deployedPackage := withPackageDefinition(zarfState.DeployedPackage{
+		Name: "test-pkg",
+	}, zarfAPI.Package{Metadata: zarfAPI.PackageMetadata{Name: "test-pkg"}})
+	client := &zarfCluster.Cluster{Clientset: fake.NewSimpleClientset(newPackageStateSecret(t, deployedPackage))}
+	cluster := &MockCluster{}
+	cluster.On("NewWithWait", mock.Anything).Return(client, nil).Twice()
+	packager := &MockPackager{}
+	packager.On("Remove", mock.Anything, mock.Anything, mock.Anything).Return(errors.New("remove failed")).Once()
+	packageResource := NewPackageResource(nil, packager, nil, cluster).(*PackageResource)
+	state := buildTestState(t, packageResource, NewTestPackageResourceModel(WithDeployedState()))
+
+	var resp resource.DeleteResponse
+	packageResource.Delete(context.Background(), resource.DeleteRequest{State: state}, &resp)
+
+	require.True(t, resp.Diagnostics.HasError())
+	assert.Contains(t, resp.Diagnostics.Errors()[0].Detail(), "remove failed")
+	packager.AssertExpectations(t)
 }

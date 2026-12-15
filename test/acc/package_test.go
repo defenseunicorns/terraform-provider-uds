@@ -24,6 +24,7 @@ import (
 	gcrRegistry "github.com/google/go-containerregistry/pkg/registry"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	zarfCluster "github.com/zarf-dev/zarf/src/pkg/cluster"
 	zarfPackager "github.com/zarf-dev/zarf/src/pkg/packager"
 	"github.com/zarf-dev/zarf/src/pkg/packager/filters"
 	"github.com/zarf-dev/zarf/src/pkg/packager/layout"
@@ -38,10 +39,13 @@ import (
 
 const (
 	// renovate: datasource=github-tags depName=zarf-dev/zarf
-	initPackageVersion = "v0.85.0"
+	initPackageVersion = "v1.1.0"
+
+	// renovate: datasource=github-tags depName=zarf-dev/zarf
+	betaInitPackageVersion = "v1.1.0"
 
 	// renovate: datasource=docker depName=ghcr.io/defenseunicorns/packages/uds/core-crds versioning=semver extractVersion=^(?<version>.*)-upstream$
-	udsCoreCRDsPackageVersion = "1.12.0"
+	udsCoreCRDsPackageVersion = "1.18.0"
 
 	// renovate: datasource=docker depName=ghcr.io/defenseunicorns/packages/uds/nginx versioning=semver extractVersion=^(?<version>.*)-upstream$
 	udsNginxPackageVersion = "1.31.1-uds.1"
@@ -112,6 +116,39 @@ func buildZarfLifecycleFixture(t *testing.T) string {
 	packagePath := filepath.Join(outputDir, fmt.Sprintf("zarf-package-zarf-lifecycle-%s-0.1.0.tar.zst", runtime.GOARCH))
 	if _, err := os.Stat(packagePath); err != nil {
 		t.Fatalf("expected lifecycle package at %s: %v\n%s", packagePath, err, output)
+	}
+	return packagePath
+}
+
+func buildZarfBetaLifecycleFixture(t *testing.T) string {
+	t.Helper()
+
+	fixtureDir, err := filepath.Abs("fixtures/zarf_beta_lifecycle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputDir := t.TempDir()
+
+	cmd := exec.Command(
+		"uds",
+		"zarf",
+		"package",
+		"create",
+		fixtureDir,
+		"--architecture", runtime.GOARCH,
+		"--confirm",
+		"--features", "v1beta1=true,values=true",
+		"--output", outputDir,
+		"--skip-sbom",
+	)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to build beta lifecycle package: %v\n%s", err, output)
+	}
+
+	packagePath := filepath.Join(outputDir, fmt.Sprintf("zarf-package-zarf-beta-lifecycle-%s-0.1.0.tar.zst", runtime.GOARCH))
+	if _, err := os.Stat(packagePath); err != nil {
+		t.Fatalf("expected beta lifecycle package at %s: %v\n%s", packagePath, err, output)
 	}
 	return packagePath
 }
@@ -351,6 +388,166 @@ func TestAccPackageResourceMutableOCITagDigest(t *testing.T) {
 		},
 	})
 }
+func buildPackageAdoptionFixtures(t *testing.T, version string) (string, string) {
+	t.Helper()
+
+	fixtureDir, err := filepath.Abs("fixtures/package_adoption")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputDir := t.TempDir()
+	sourcePackageDir := filepath.Join(fixtureDir, "package")
+
+	packageCmd := exec.Command(
+		"uds", "zarf", "package", "create", sourcePackageDir,
+		"--architecture", runtime.GOARCH,
+		"--set", "VERSION="+version,
+		"--confirm",
+		"--output", outputDir,
+		"--skip-sbom",
+	)
+	if output, err := packageCmd.CombinedOutput(); err != nil {
+		t.Fatalf("failed to build package adoption fixture: %v\n%s", err, output)
+	}
+	packagePath := filepath.Join(outputDir, fmt.Sprintf("zarf-package-adoption-canonical-%s-%s.tar.zst", runtime.GOARCH, version))
+	if _, err := os.Stat(packagePath); err != nil {
+		t.Fatalf("expected package adoption fixture at %s: %v", packagePath, err)
+	}
+
+	// Build one canonical Zarf package, then copy those exact archive bytes to
+	// the filename UDS expects for the aliased bundle entry. UDS CLI applies the
+	// bundle entry name override when it deploys the resulting bundle.
+	bundleDir := t.TempDir()
+	stagedPackageDir := filepath.Join(bundleDir, "package")
+	if err := os.MkdirAll(stagedPackageDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	packageBytes, err := os.ReadFile(packagePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasPackagePath := filepath.Join(stagedPackageDir, fmt.Sprintf("zarf-package-adoption-alias-%s-%s.tar.zst", runtime.GOARCH, version))
+	if err := os.WriteFile(aliasPackagePath, packageBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bundleDefinition, err := os.ReadFile(filepath.Join(fixtureDir, "uds-bundle.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundleDefinition = bytes.ReplaceAll(bundleDefinition, []byte("0.1.0"), []byte(version))
+	if err := os.WriteFile(filepath.Join(bundleDir, "uds-bundle.yaml"), bundleDefinition, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bundleCmd := exec.Command(
+		"uds", "create", bundleDir,
+		"--architecture", runtime.GOARCH,
+		"--confirm",
+		"--output", outputDir,
+	)
+	if output, err := bundleCmd.CombinedOutput(); err != nil {
+		t.Fatalf("failed to build package adoption bundle: %v\n%s", err, output)
+	}
+	bundlePath := filepath.Join(outputDir, fmt.Sprintf("uds-bundle-package-adoption-%s-%s.tar.zst", runtime.GOARCH, version))
+	if _, err := os.Stat(bundlePath); err != nil {
+		t.Fatalf("expected package adoption bundle at %s: %v", bundlePath, err)
+	}
+	return packagePath, bundlePath
+}
+
+func deployBundleWithAliasedPackage(t *testing.T, bundlePath string) {
+	t.Helper()
+	cmd := exec.Command("uds", "deploy", bundlePath, "--confirm")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("failed to deploy bundle with aliased package: %v\n%s", err, output)
+	}
+}
+
+func deployCanonicalPackageAdoptionFixture(t *testing.T, packagePath string) {
+	t.Helper()
+	cmd := exec.Command("uds", "zarf", "package", "deploy", packagePath, "--namespace", "adoption-test", "--confirm")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("failed to deploy canonical package adoption fixture: %v\n%s", err, output)
+	}
+}
+
+func packageAdoptionConfig(packagePath, resourceName string) string {
+	return fmt.Sprintf(`
+resource "uds_package" %q {
+  source       = %q
+  architecture = %q
+  namespace    = "adoption-test"
+
+  signature_verification = {
+    verify = false
+  }
+}
+`, resourceName, packagePath, runtime.GOARCH)
+}
+
+func packageAdoptionRemovedConfig(resourceName string) string {
+	return fmt.Sprintf(`
+removed {
+  from = uds_package.%s
+
+  lifecycle {
+    destroy = false
+  }
+}
+`, resourceName)
+}
+
+func checkPackageAdoptionIdentities(present, absent []zarfState.DeployedPackage) resource.TestCheckFunc {
+	return func(_ *terraform.State) error {
+		clientset, err := acceptanceKubernetesClient()
+		if err != nil {
+			return err
+		}
+		for _, pkg := range present {
+			if _, err := clientset.CoreV1().Secrets(zarfState.ZarfNamespaceName).Get(context.Background(), pkg.GetSecretName(), metav1.GetOptions{}); err != nil {
+				return fmt.Errorf("expected package identity %s: %w", pkg.GetSecretName(), err)
+			}
+		}
+		for _, pkg := range absent {
+			if _, err := clientset.CoreV1().Secrets(zarfState.ZarfNamespaceName).Get(context.Background(), pkg.GetSecretName(), metav1.GetOptions{}); err == nil {
+				return fmt.Errorf("unexpected package identity %s", pkg.GetSecretName())
+			} else if !apierrors.IsNotFound(err) {
+				return fmt.Errorf("failed checking package identity %s: %w", pkg.GetSecretName(), err)
+			}
+		}
+		return nil
+	}
+}
+
+func cleanupPackageAdoptionIdentity(t *testing.T, pkg zarfState.DeployedPackage) {
+	t.Helper()
+	clientset, err := acceptanceKubernetesClient()
+	if err != nil {
+		t.Logf("could not initialize package adoption cleanup: %v", err)
+		return
+	}
+	err = clientset.CoreV1().Secrets(zarfState.ZarfNamespaceName).Delete(context.Background(), pkg.GetSecretName(), metav1.DeleteOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		t.Logf("could not clean up package adoption identity %s: %v", pkg.GetSecretName(), err)
+	}
+	err = clientset.CoreV1().ConfigMaps("adoption-test").Delete(context.Background(), "package-adoption-marker", metav1.DeleteOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		t.Logf("could not clean up package adoption marker: %v", err)
+	}
+}
+
+func cleanupPackageAdoptionNamespace(t *testing.T) {
+	t.Helper()
+	clientset, err := acceptanceKubernetesClient()
+	if err != nil {
+		t.Logf("could not initialize package adoption namespace cleanup: %v", err)
+		return
+	}
+	err = clientset.CoreV1().Namespaces().Delete(context.Background(), "adoption-test", metav1.DeleteOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		t.Logf("could not clean up package adoption namespace: %v", err)
+	}
+}
 
 var testAccPackageResourceConfig = fmt.Sprintf(`
 resource "uds_package" "init" {
@@ -383,10 +580,111 @@ func TestAccPackageResource(t *testing.T) {
 	})
 }
 
+func TestAccPackageResourceAdoptionSafety(t *testing.T) {
+	if os.Getenv(resource.EnvTfAcc) == "" {
+		t.Skip("Acceptance tests skipped unless TF_ACC=1")
+	}
+	t.Cleanup(func() { cleanupPackageAdoptionNamespace(t) })
+
+	t.Run("provisional alias import is read only and removable from state", func(t *testing.T) {
+		packagePath, bundlePath := buildPackageAdoptionFixtures(t, "0.1.0")
+		alias := zarfState.DeployedPackage{Name: "adoption-alias", NamespaceOverride: "adoption-test"}
+		canonical := zarfState.DeployedPackage{Name: "adoption-canonical", NamespaceOverride: "adoption-test"}
+		deployBundleWithAliasedPackage(t, bundlePath)
+		t.Cleanup(func() { cleanupPackageAdoptionIdentity(t, alias) })
+		if err := checkPackageAdoptionIdentities([]zarfState.DeployedPackage{alias}, []zarfState.DeployedPackage{canonical})(nil); err != nil {
+			t.Fatal(err)
+		}
+		config := packageAdoptionConfig(packagePath, "alias")
+
+		resource.Test(t, resource.TestCase{
+			PreCheck:                 func() { testAccPreCheck(t) },
+			ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+			Steps: []resource.TestStep{
+				{
+					ResourceName:    "uds_package.alias",
+					Config:          config,
+					ImportState:     true,
+					ImportStateKind: resource.ImportBlockWithID,
+					ImportStateId:   "adoption-test:adoption-alias",
+					ExpectError:     regexp.MustCompile(`Cannot manage package whose deployed name differs from its package-defined name`),
+				},
+				{
+					ResourceName:       "uds_package.alias",
+					Config:             config,
+					ImportState:        true,
+					ImportStateId:      "adoption-test:adoption-alias",
+					ImportStatePersist: true,
+				},
+				{
+					Config:      config,
+					PlanOnly:    true,
+					ExpectError: regexp.MustCompile(`Cannot manage package whose deployed name differs from its package-defined name`),
+				},
+				{
+					Config: packageAdoptionRemovedConfig("alias"),
+					Check:  checkPackageAdoptionIdentities([]zarfState.DeployedPackage{alias}, []zarfState.DeployedPackage{canonical}),
+				},
+			},
+		})
+	})
+
+	t.Run("canonical import and redeployment retain one identity", func(t *testing.T) {
+		packagePath, _ := buildPackageAdoptionFixtures(t, "0.1.0")
+		alias := zarfState.DeployedPackage{Name: "adoption-alias", NamespaceOverride: "adoption-test"}
+		canonical := zarfState.DeployedPackage{Name: "adoption-canonical", NamespaceOverride: "adoption-test"}
+		deployCanonicalPackageAdoptionFixture(t, packagePath)
+		t.Cleanup(func() { cleanupPackageAdoptionIdentity(t, canonical) })
+		if err := checkPackageAdoptionIdentities([]zarfState.DeployedPackage{canonical}, []zarfState.DeployedPackage{alias})(nil); err != nil {
+			t.Fatal(err)
+		}
+		config := packageAdoptionConfig(packagePath, "canonical")
+		updatedPackagePath, _ := buildPackageAdoptionFixtures(t, "0.2.0")
+		updatedConfig := packageAdoptionConfig(updatedPackagePath, "canonical")
+
+		resource.Test(t, resource.TestCase{
+			PreCheck:                 func() { testAccPreCheck(t) },
+			ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+			Steps: []resource.TestStep{
+				{
+					ResourceName:    "uds_package.canonical",
+					Config:          config,
+					ImportState:     true,
+					ImportStateKind: resource.ImportBlockWithID,
+					ImportStateId:   "adoption-test:adoption-canonical",
+					// Zarf's deployed state cannot reconstruct all configured inputs, so
+					// configuration-driven import currently plans a follow-up deployment.
+					ExpectNonEmptyPlan: true,
+				},
+				{
+					ResourceName:       "uds_package.canonical",
+					Config:             config,
+					ImportState:        true,
+					ImportStateId:      "adoption-test:adoption-canonical",
+					ImportStatePersist: true,
+				},
+				{
+					Config: updatedConfig,
+					Check: resource.ComposeAggregateTestCheckFunc(
+						resource.TestCheckResourceAttr("uds_package.canonical", "id", "adoption-test:adoption-canonical"),
+						resource.TestCheckResourceAttr("uds_package.canonical", "name", "adoption-canonical"),
+						resource.TestCheckResourceAttr("uds_package.canonical", "metadata.version", "0.2.0"),
+						checkPackageAdoptionIdentities([]zarfState.DeployedPackage{canonical}, []zarfState.DeployedPackage{alias}),
+					),
+				},
+			},
+		})
+	})
+}
+
 var testAccPackageResourceRemoteValuesConfig = fmt.Sprintf(`
 resource "uds_package" "nginx" {
   source       = "oci://ghcr.io/defenseunicorns/packages/uds/nginx:%s-%s"
   architecture = "%s"
+
+  signature_verification = {
+    verify = false
+  }
 
   values = {
     nginx = {
@@ -400,6 +698,10 @@ var testAccPackageResourceRemoteValuesInvalidPathConfig = fmt.Sprintf(`
 resource "uds_package" "nginx" {
   source       = "oci://ghcr.io/defenseunicorns/packages/uds/nginx:%s-%s"
   architecture = "%s"
+
+  signature_verification = {
+    verify = false
+  }
 
   values = {
     nginx = {
@@ -418,6 +720,10 @@ resource "uds_package" "init" {
   source       = "oci://ghcr.io/zarf-dev/packages/init:values-test-missing"
   architecture = "%s"
   optional_components = ["definitely-not-a-component"]
+
+  signature_verification = {
+    public_key = "unused-test-key"
+  }
 
   values = {
     definitely_unexposed_by_zarf_init_values_test = "deferred"
@@ -455,10 +761,44 @@ func TestAccPackageResourcePlanValidation(t *testing.T) {
 	})
 }
 
+func TestAccPackageResourceBetaVariablesPlanValidation(t *testing.T) {
+	if os.Getenv(resource.EnvTfAcc) == "" {
+		t.Skip("Acceptance tests skipped unless TF_ACC=1")
+	}
+
+	packagePath := buildZarfBetaLifecycleFixture(t)
+	config := fmt.Sprintf(`
+resource "uds_package" "beta_variables" {
+  source       = %q
+  architecture = %q
+
+  signature_verification = {
+    verify = false
+  }
+
+  vars = [{
+    name  = "EXAMPLE"
+    value = "value"
+  }]
+}
+`, packagePath, runtime.GOARCH)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config:      config,
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile(`Zarf v1beta1 packages do not support vars`),
+		}},
+	})
+}
+
 type zarfValuesTestConfig struct {
 	PackagePath       string
 	InitPackageSource string
 	CoreCRDsSource    string
+	CoreCRDsVersion   string
 	NginxSource       string
 	Architecture      string
 	AnnotationVersion string
@@ -506,6 +846,10 @@ resource "uds_package" "values" {
   architecture = "{{ .Architecture }}"
   namespace    = "zarf-values"
 
+  signature_verification = {
+    verify = false
+  }
+
   values = {
     config = {
       annotations = {
@@ -541,6 +885,12 @@ resource "uds_package" "uds_crds" {
 
   source       = "{{ .CoreCRDsSource }}"
   architecture = "{{ .Architecture }}"
+  signature_verification = {
+    keyless = {
+      certificate_identity    = "https://github.com/defenseunicorns/uds-core/.github/workflows/publish.yaml@refs/tags/v{{ .CoreCRDsVersion }}"
+      certificate_oidc_issuer = "https://token.actions.githubusercontent.com"
+    }
+  }
 }
 
 resource "uds_package" "nginx" {
@@ -548,6 +898,10 @@ resource "uds_package" "nginx" {
 
   source       = "{{ .NginxSource }}"
   architecture = "{{ .Architecture }}"
+
+  signature_verification = {
+    verify = false
+  }
 
   values = {
     nginx = {
@@ -697,6 +1051,10 @@ resource "uds_package" "lifecycle" {
   depends_on   = [uds_package.init]
   source       = %q
   architecture = "%s"
+
+  signature_verification = {
+    verify = false
+  }
 }
 `, initPackageVersion, runtime.GOARCH, packagePath, runtime.GOARCH)
 }
@@ -774,6 +1132,99 @@ func checkZarfLifecycleResourcesDestroyed(_ *terraform.State) error {
 	return nil
 }
 
+func renderZarfBetaLifecyclePackageConfig(packagePath, marker, token string, includeOptional bool) string {
+	optionalComponents := "[]"
+	if includeOptional {
+		optionalComponents = `["optional"]`
+	}
+	return fmt.Sprintf(`
+resource "uds_package" "init" {
+  source       = "oci://ghcr.io/zarf-dev/packages/v1beta1/init:%s"
+  architecture = "%s"
+  signature_verification = {
+    keyless = {
+      certificate_identity_regexp = "https://github\\.com/zarf-dev/zarf/\\.github/workflows/publish-v1beta1-init-package\\.yml@refs/tags/v\\d+\\.\\d+\\.\\d+"
+      certificate_oidc_issuer     = "https://token.actions.githubusercontent.com"
+    }
+  }
+}
+
+resource "uds_package" "beta_lifecycle" {
+  depends_on   = [uds_package.init]
+  source              = %q
+  architecture        = "%s"
+  optional_components = %s
+  values = {
+    marker = %q
+  }
+  sensitive_values = {
+    token = %q
+  }
+
+  signature_verification = {
+    verify = false
+  }
+}
+`, betaInitPackageVersion, runtime.GOARCH, packagePath, runtime.GOARCH, optionalComponents, marker, token)
+}
+
+func checkZarfBetaLifecycleResources(marker string, optionalPresent, removalPresent bool) resource.TestCheckFunc {
+	return func(_ *terraform.State) error {
+		clientset, err := acceptanceKubernetesClient()
+		if err != nil {
+			return err
+		}
+
+		configMaps := clientset.CoreV1().ConfigMaps("default")
+		if _, err := configMaps.Get(context.Background(), "zarf-beta-lifecycle-package-state", metav1.GetOptions{}); err != nil {
+			return fmt.Errorf("failed to get beta lifecycle package-state configmap: %w", err)
+		}
+		for name, present := range map[string]bool{
+			"zarf-beta-lifecycle-action-marker":            true,
+			"zarf-beta-lifecycle-optional-marker":          optionalPresent,
+			"zarf-beta-lifecycle-component-removal-marker": removalPresent,
+		} {
+			configMap, err := configMaps.Get(context.Background(), name, metav1.GetOptions{})
+			if present && err != nil {
+				return fmt.Errorf("failed to get beta lifecycle configmap %s: %w", name, err)
+			}
+			if !present && err == nil {
+				return fmt.Errorf("expected beta lifecycle configmap %s to be absent", name)
+			}
+			if !present && !apierrors.IsNotFound(err) {
+				return fmt.Errorf("failed to check beta lifecycle configmap %s: %w", name, err)
+			}
+			if present && configMap.Data["marker"] != marker {
+				return fmt.Errorf("expected beta lifecycle configmap %s marker %q, got %q", name, marker, configMap.Data["marker"])
+			}
+		}
+		return nil
+	}
+}
+
+func checkZarfBetaLifecycleResourcesDestroyed(_ *terraform.State) error {
+	clientset, err := acceptanceKubernetesClient()
+	if err != nil {
+		return err
+	}
+	configMaps := clientset.CoreV1().ConfigMaps("default")
+	for _, name := range []string{
+		"zarf-beta-lifecycle-action-marker",
+		"zarf-beta-lifecycle-component-removal-marker",
+		"zarf-beta-lifecycle-optional-marker",
+		"zarf-beta-lifecycle-package-state",
+	} {
+		_, err := configMaps.Get(context.Background(), name, metav1.GetOptions{})
+		if err == nil {
+			return fmt.Errorf("expected beta lifecycle configmap %s to be deleted", name)
+		}
+		if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("failed to check beta lifecycle configmap %s cleanup: %w", name, err)
+		}
+	}
+	return nil
+}
+
 func TestAccPackageResourceZarfValues(t *testing.T) {
 	if os.Getenv(resource.EnvTfAcc) == "" {
 		t.Skip("Acceptance tests skipped unless TF_ACC=1")
@@ -784,6 +1235,7 @@ func TestAccPackageResourceZarfValues(t *testing.T) {
 		PackagePath:       packagePath,
 		InitPackageSource: fmt.Sprintf("oci://ghcr.io/zarf-dev/packages/init:%s", initPackageVersion),
 		CoreCRDsSource:    fmt.Sprintf("oci://ghcr.io/defenseunicorns/packages/uds/core-crds:%s-%s", udsCoreCRDsPackageVersion, udsPackageFlavor),
+		CoreCRDsVersion:   udsCoreCRDsPackageVersion,
 		NginxSource:       fmt.Sprintf("oci://ghcr.io/defenseunicorns/packages/uds/nginx:%s-%s", udsNginxPackageVersion, udsPackageFlavor),
 		Architecture:      runtime.GOARCH,
 		AnnotationVersion: "0.1.0",
@@ -854,6 +1306,52 @@ func TestAccPackageResourceZarfLifecycle(t *testing.T) {
 					resource.TestCheckResourceAttr("uds_package.lifecycle", "id", "zarf-lifecycle"),
 					resource.TestCheckResourceAttr("uds_package.lifecycle", "metadata.version", "0.1.0"),
 					checkAppliedZarfLifecycleResources,
+				),
+			},
+		},
+	})
+}
+
+func TestAccPackageResourceZarfBetaLifecycle(t *testing.T) {
+	if os.Getenv(resource.EnvTfAcc) == "" {
+		t.Skip("Acceptance tests skipped unless TF_ACC=1")
+	}
+
+	packagePath := buildZarfBetaLifecycleFixture(t)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             checkZarfBetaLifecycleResourcesDestroyed,
+		Steps: []resource.TestStep{
+			{
+				Config: renderZarfBetaLifecyclePackageConfig(packagePath, "initial", "initial-secret", true),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("uds_package.init", "metadata.version", betaInitPackageVersion),
+					resource.TestCheckResourceAttr("uds_package.beta_lifecycle", "id", "zarf-beta-lifecycle"),
+					resource.TestCheckResourceAttr("uds_package.beta_lifecycle", "metadata.version", "0.1.0"),
+					resource.TestCheckResourceAttr("uds_package.beta_lifecycle", "metadata.status", "Succeeded"),
+					resource.TestCheckResourceAttr("uds_package.beta_lifecycle", "optional_components.#", "1"),
+					checkZarfBetaLifecycleResources("initial", true, false),
+				),
+			},
+			{
+				Config:   renderZarfBetaLifecyclePackageConfig(packagePath, "initial", "initial-secret", true),
+				PlanOnly: true,
+			},
+			{
+				ResourceName:  "uds_package.beta_lifecycle",
+				ImportState:   true,
+				ImportStateId: "zarf-beta-lifecycle",
+			},
+			{
+				Config: renderZarfBetaLifecyclePackageConfig(packagePath, "updated", "updated-secret", false),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("uds_package.beta_lifecycle", "id", "zarf-beta-lifecycle"),
+					resource.TestCheckResourceAttr("uds_package.beta_lifecycle", "metadata.version", "0.1.0"),
+					resource.TestCheckResourceAttr("uds_package.beta_lifecycle", "metadata.status", "Succeeded"),
+					resource.TestCheckResourceAttr("uds_package.beta_lifecycle", "optional_components.#", "0"),
+					checkZarfBetaLifecycleResources("updated", false, true),
 				),
 			},
 		},
@@ -1070,16 +1568,12 @@ func readFailedPackageState() (zarfState.DeployedPackage, error) {
 	if err != nil {
 		return zarfState.DeployedPackage{}, err
 	}
-	deployedPackageRef := zarfState.DeployedPackage{Name: "failed-package", NamespaceOverride: "failed-package"}
-	secret, err := clientset.CoreV1().Secrets(zarfState.ZarfNamespaceName).Get(context.Background(), deployedPackageRef.GetSecretName(), metav1.GetOptions{})
+	c := &zarfCluster.Cluster{Clientset: clientset}
+	deployedPackage, err := c.GetDeployedPackage(context.Background(), "failed-package", zarfState.WithPackageNamespaceOverride("failed-package"))
 	if err != nil {
-		return zarfState.DeployedPackage{}, fmt.Errorf("failed to get failed package state secret: %w", err)
+		return zarfState.DeployedPackage{}, fmt.Errorf("failed to get failed package deployment record: %w", err)
 	}
-	var deployedPackage zarfState.DeployedPackage
-	if err := json.Unmarshal(secret.Data["data"], &deployedPackage); err != nil {
-		return zarfState.DeployedPackage{}, fmt.Errorf("failed to decode failed package state secret: %w", err)
-	}
-	return deployedPackage, nil
+	return *deployedPackage, nil
 }
 
 func acceptanceKubernetesClient() (*kubernetes.Clientset, error) {

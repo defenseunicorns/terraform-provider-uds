@@ -8,6 +8,10 @@ resource "uds_package" "podinfo" {
   architecture = var.architecture
   namespace    = "podinfo"
 
+  signature_verification = {
+    verify = false
+  }
+
   values = {
     logLevel = "debug"
     service = {
@@ -48,6 +52,13 @@ resource "uds_package" "uds_crds" {
 
   source       = "oci://ghcr.io/defenseunicorns/packages/uds/core-crds:${local.uds_core_crds_version}-${local.uds_package_flavor}"
   architecture = var.architecture
+
+  signature_verification = {
+    keyless = {
+      certificate_identity    = "https://github.com/defenseunicorns/uds-core/.github/workflows/publish.yaml@refs/tags/v${local.uds_core_crds_version}"
+      certificate_oidc_issuer = "https://token.actions.githubusercontent.com"
+    }
+  }
 }
 
 resource "uds_package" "nginx" {
@@ -55,6 +66,10 @@ resource "uds_package" "nginx" {
 
   source       = "oci://ghcr.io/defenseunicorns/packages/uds/nginx:${local.uds_nginx_version}-${local.uds_package_flavor}"
   architecture = var.architecture
+
+  signature_verification = {
+    verify = false
+  }
 
   values = {
     nginx = {

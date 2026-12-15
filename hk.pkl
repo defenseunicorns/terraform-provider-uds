@@ -1,5 +1,5 @@
-amends "package://github.com/jdx/hk/releases/download/v1.49.0/hk@1.49.0#/Config.pkl"
-import "package://github.com/jdx/hk/releases/download/v1.49.0/hk@1.49.0#/Builtins.pkl"
+amends "package://github.com/jdx/hk/releases/download/v2.0.0/hk@2.0.0#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.0.0/hk@2.0.0#/Builtins.pkl"
 
 local linters = new Mapping<String, Step> {
     ["check-added-large-files"] {
@@ -35,9 +35,13 @@ local linters = new Mapping<String, Step> {
         fix = "go mod tidy"
         glob = List("**/*.go", "go.mod", "go.sum")
     }
+    ["renovate-config"] {
+        check = "uds run -f tasks/lint.yaml common:renovate"
+        glob = List("renovate.json")
+    }
     ["license-check"] {
-        check = "uds run lint:license"
-        fix = "uds run lint:fix-license"
+        check = "uds run lint-tasks:license"
+        fix = "uds run lint-tasks:fix-license"
     }
     ["generated-docs"] {
         check = """
@@ -67,19 +71,13 @@ hooks {
     ["pre-commit"] {
         fix = true
         stash = "git"
-        steps {
-            ...linters
-        }
+        steps = linters
     }
     ["check"] {
-        steps {
-            ...linters
-        }
+        steps = linters
     }
     ["fix"] {
         fix = true
-        steps {
-            ...linters
-        }
+        steps = linters
     }
 }

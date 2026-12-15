@@ -17,7 +17,14 @@ import {
 }
 
 resource "uds_package" "init" {
-  source = "oci://ghcr.io/zarf-dev/packages/init:v0.85.0"
+  source = "oci://ghcr.io/zarf-dev/packages/v1beta1/init:v1.1.0"
+
+  signature_verification = {
+    keyless = {
+      certificate_identity_regexp = "https://github\\.com/zarf-dev/zarf/\\.github/workflows/publish-v1beta1-init-package\\.yml@refs/tags/v\\d+\\.\\d+\\.\\d+"
+      certificate_oidc_issuer     = "https://token.actions.githubusercontent.com"
+    }
+  }
 }
 
 # With a namespace override, the import ID is the namespace and package name:

@@ -22,11 +22,11 @@ This example verifies the Zarf init package, then deploys another package with s
 
 ```terraform
 resource "uds_package" "init" {
-  source = "oci://ghcr.io/zarf-dev/packages/init:v0.85.0"
+  source = "oci://ghcr.io/zarf-dev/packages/v1beta1/init:v1.1.0"
 
   signature_verification = {
     keyless = {
-      certificate_identity_regexp = "https://github\\.com/zarf-dev/zarf/\\.github/workflows/release\\.yml@refs/tags/v\\d+\\.\\d+\\.\\d+"
+      certificate_identity_regexp = "https://github\\.com/zarf-dev/zarf/\\.github/workflows/publish-v1beta1-init-package\\.yml@refs/tags/v\\d+\\.\\d+\\.\\d+"
       certificate_oidc_issuer     = "https://token.actions.githubusercontent.com"
     }
   }
@@ -54,6 +54,8 @@ resource "uds_package" "dos_games" {
 
 ### Values and Sensitive Values
 
+~> Zarf persists deployment inputs, including sensitive values, in package metadata Secrets. Marking a value sensitive controls Terraform/OpenTofu display; it does not prevent storage or encrypt the value.
+
 The [Zarf values example](https://github.com/defenseunicorns/terraform-provider-uds/tree/main/examples/zarf_values) contains the complete runnable configuration.
 
 ```terraform
@@ -63,6 +65,10 @@ resource "uds_package" "podinfo" {
   source       = "./zarf-package-podinfo-${var.architecture}-0.1.0.tar.zst"
   architecture = var.architecture
   namespace    = "podinfo"
+
+  signature_verification = {
+    verify = false
+  }
 
   values = {
     logLevel = "debug"
@@ -104,6 +110,13 @@ resource "uds_package" "uds_crds" {
 
   source       = "oci://ghcr.io/defenseunicorns/packages/uds/core-crds:${local.uds_core_crds_version}-${local.uds_package_flavor}"
   architecture = var.architecture
+
+  signature_verification = {
+    keyless = {
+      certificate_identity    = "https://github.com/defenseunicorns/uds-core/.github/workflows/publish.yaml@refs/tags/v${local.uds_core_crds_version}"
+      certificate_oidc_issuer = "https://token.actions.githubusercontent.com"
+    }
+  }
 }
 
 resource "uds_package" "nginx" {
@@ -111,6 +124,10 @@ resource "uds_package" "nginx" {
 
   source       = "oci://ghcr.io/defenseunicorns/packages/uds/nginx:${local.uds_nginx_version}-${local.uds_package_flavor}"
   architecture = var.architecture
+
+  signature_verification = {
+    verify = false
+  }
 
   values = {
     nginx = {
@@ -129,12 +146,12 @@ Use `optional_components` to select optional components declared by the package.
 
 ```terraform
 resource "uds_package" "init_with_git_server" {
-  source              = "oci://ghcr.io/zarf-dev/packages/init:v0.85.0"
+  source              = "oci://ghcr.io/zarf-dev/packages/v1beta1/init:v1.1.0"
   optional_components = ["git-server"]
 
   signature_verification = {
     keyless = {
-      certificate_identity_regexp = "https://github\\.com/zarf-dev/zarf/\\.github/workflows/release\\.yml@refs/tags/v\\d+\\.\\d+\\.\\d+"
+      certificate_identity_regexp = "https://github\\.com/zarf-dev/zarf/\\.github/workflows/publish-v1beta1-init-package\\.yml@refs/tags/v\\d+\\.\\d+\\.\\d+"
       certificate_oidc_issuer     = "https://token.actions.githubusercontent.com"
     }
   }
@@ -177,19 +194,19 @@ When plan validation is enabled, local tarball and split-package sources are has
 - `component` (Block Set, Deprecated) [Deprecated] Legacy component selection and override configuration. Use `optional_components` to select optional components. Mutually exclusive with `optional_components`. (see [below for nested schema](#nestedblock--component))
 - `namespace` (String) [Alpha] Namespace in which to deploy the UDS package.
 - `optional_components` (Set of String) [Alpha] Set of optional package component names to install. Case-sensitive. Mutually exclusive with `component` blocks — specifying both is a validation error. When omitted or set to an empty list, only required package components are installed.
-- `sensitive_values` (Dynamic, Sensitive) [Alpha] Sensitive Zarf package values to apply at deploy time. Packages with a values schema are validated against that schema. Values are redacted from Terraform/OpenTofu output. Cannot be used with component blocks.
-- `sensitive_vars` (Attributes Set) Sensitive UDS package variables to set. (see [below for nested schema](#nestedatt--sensitive_vars))
-- `signature_verification` (Attributes) Signature verification configuration. Omit to use defaults (verification enabled, no key). (see [below for nested schema](#nestedatt--signature_verification))
+- `sensitive_values` (Dynamic, Sensitive) [Alpha] Sensitive Zarf package values to apply during deployment and removal. Packages with a values schema are validated against that schema during deployment. Values are redacted from Terraform/OpenTofu output. Cannot be used with component blocks.
+- `sensitive_vars` (Attributes Set) Sensitive UDS package variables to set. Zarf v1beta1 packages do not support variables; use sensitive_values instead. (see [below for nested schema](#nestedatt--sensitive_vars))
+- `signature_verification` (Attributes) Signature verification configuration. Verification is enabled by default and requires `public_key` or `keyless`. Set `verify` to `false` to skip verification. (see [below for nested schema](#nestedatt--signature_verification))
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
-- `values` (Dynamic) [Alpha] Zarf package values to apply at deploy time. Packages with a values schema are validated against that schema. Cannot be used with component blocks.
-- `vars` (Attributes Set) UDS package variables to set. (see [below for nested schema](#nestedatt--vars))
+- `values` (Dynamic) [Alpha] Zarf package values to apply during deployment and removal. Packages with a values schema are validated against that schema during deployment. Cannot be used with component blocks.
+- `vars` (Attributes Set) UDS package variables to set. Zarf v1beta1 packages do not support variables; use values instead. (see [below for nested schema](#nestedatt--vars))
 
 ### Read-Only
 
 - `connect_strings` (Attributes Set) Connect strings for connecting to services deployed by the package. (see [below for nested schema](#nestedatt--connect_strings))
 - `id` (String) Identifier for the deployed UDS package.
 - `kind` (String) Kind of UDS package; ZarfInitConfig or ZarfPackageConfig.
-- `metadata` (Attributes) Metadata retrieved from the UDS package (zarf.yaml). (see [below for nested schema](#nestedatt--metadata))
+- `metadata` (Attributes) Package metadata and deployment information retrieved from Zarf. (see [below for nested schema](#nestedatt--metadata))
 - `name` (String) Name of the UDS Package.
 - `set_variables` (Map of String, Sensitive) Computed map of zarf variables set for this package.
 - `source_digest` (String) Resolved digest of the desired package source during planning and the package actually deployed after apply or refresh. A digest change triggers an in-place redeployment without changing `source`.
@@ -254,7 +271,7 @@ Optional:
 
 - `keyless` (Attributes) Keyless (Sigstore/OIDC) signature verification configuration. Mutually exclusive with `public_key`. (see [below for nested schema](#nestedatt--signature_verification--keyless))
 - `public_key` (String) Raw public key value to validate against a key-signed UDS package. Mutually exclusive with `keyless`.
-- `verify` (Boolean) When true, verify the signature of a signed UDS package. When false, skip package signature verification.
+- `verify` (Boolean) When true, require a signed UDS package and verify its signature using `public_key` or `keyless`. When false, skip package signature verification.
 
 <a id="nestedatt--signature_verification--keyless"></a>
 ### Nested Schema for `signature_verification.keyless`
@@ -309,14 +326,28 @@ Read-Only:
 - `digest` (String) Digest of the deployed UDS package.
 - `generation` (Number) Deployment generation of the UDS package.
 - `name` (String) Name of the UDS package. Used to identify the deployed UDS package.
-- `status` (String) Deployment status of the UDS package.
+- `status` (String) Deployment status of the UDS package. Possible values are Succeeded, Failed, Deploying, and Unknown.
 - `version` (String) Version of the UDS package, from the zarf.yaml file.
 
 ## Import
 
 Import is supported using the following syntax:
 
-> Import records the package ID in state. The first apply after import redeploys the package from the declared resource configuration. Zarf does not currently expose enough of the deployed configuration, including applied values, for the provider to determine whether that configuration has drifted.
+Import a deployed Zarf package using either `name` or `namespace:name`. Import and refresh do not rename, deploy, or remove the package.
+
+The deployed name must match the package-defined name from `metadata.name` in the source configured by `source` before the provider can manage it. UDS CLI **Legacy** bundle deployments can apply a deployment alias when a package entry's `name` differs from the package-defined name. The deployed Zarf record, including its embedded package metadata, then reflects that alias. The provider does not support managing these aliased deployments.
+
+A standalone CLI import may initially accept an alias because it has no resource configuration or `source` to compare. If a later plan or apply reports `Cannot manage package whose deployed name differs from its package-defined name`, leave the workload running. Remove the `uds_package` resource from the active configuration before removing its provisional state entry:
+
+```shell
+tofu state rm uds_package.example
+```
+
+!> Do not leave the resource configured after removing its state because a subsequent apply can deploy the package-defined identity prematurely. Do not use `tofu destroy`, `uds zarf package remove`, `zarf package remove`, or `helm uninstall` instead of `tofu state rm` unless you intend to remove the workload. These commands can remove shared Helm releases or Kubernetes resources.
+
+To manage an aliased deployment with this provider, first migrate it outside Terraform so its deployed name matches the package-defined name in the configured source. Follow the guarded [aliased package migration guide](https://registry.terraform.io/providers/defenseunicorns/uds/latest/docs/guides/aliased-package-migration) to assess the Legacy bundle and direct Zarf paths, confirm that both the migration command and the eventual provider configuration can reproduce required inputs, and import the new deployed identity. Some deployments using Legacy chart overrides and raw manifests require a custom migration. The provider does not automate or guarantee this migration.
+
+After a successful import, the first apply may redeploy the package. The provider does not yet reconstruct configured inputs from Zarf's saved deployment configuration; be sure to configure the deployment inputs needed by the package in your Terraform/OpenTofu resource. Deleting the Terraform resource verifies and removes the exact package identity recorded in state. If that package is already absent from the cluster, deletion succeeds without further action.
 
 In Terraform v1.5.0 and later, the [`import` block](https://developer.hashicorp.com/terraform/language/import) can be used with the `id` attribute, for example:
 
@@ -336,7 +367,14 @@ import {
 }
 
 resource "uds_package" "init" {
-  source = "oci://ghcr.io/zarf-dev/packages/init:v0.85.0"
+  source = "oci://ghcr.io/zarf-dev/packages/v1beta1/init:v1.1.0"
+
+  signature_verification = {
+    keyless = {
+      certificate_identity_regexp = "https://github\\.com/zarf-dev/zarf/\\.github/workflows/publish-v1beta1-init-package\\.yml@refs/tags/v\\d+\\.\\d+\\.\\d+"
+      certificate_oidc_issuer     = "https://token.actions.githubusercontent.com"
+    }
+  }
 }
 
 # With a namespace override, the import ID is the namespace and package name:

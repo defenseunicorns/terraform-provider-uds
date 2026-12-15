@@ -1,5 +1,120 @@
 # Changelog
 
+## [0.9.1](https://github.com/defenseunicorns/terraform-provider-uds/compare/v0.9.0...v0.9.1) (2026-12-04)
+
+
+### Miscellaneous
+
+* **deps:** update zarf to v1.1.0 ([#410](https://github.com/defenseunicorns/terraform-provider-uds/issues/410)) ([dafb54c](https://github.com/defenseunicorns/terraform-provider-uds/commit/dafb54cf2b4ff98f4f409dabbab192dc6c06460c))
+
+## [0.9.0](https://github.com/defenseunicorns/terraform-provider-uds/compare/v0.8.1...v0.9.0) (2026-11-18)
+
+
+### ⚠ BREAKING CHANGES
+
+* Zarf v1 now stores deployment records in compressed form. Redeploying or updating an existing package with this provider rewrites its deployment record in the new format, making it unreadable by older provider versions and pre-v1 Zarf clients. Downgrading the provider alone does not restore compatibility.
+
+### Miscellaneous
+
+* **deps:** update application-deps ([#399](https://github.com/defenseunicorns/terraform-provider-uds/issues/399)) ([84e5822](https://github.com/defenseunicorns/terraform-provider-uds/commit/84e5822121bcfe0b14b2f7554468fd9074c0adb8))
+* **deps:** update support dependencies to v2026.11.9 ([#403](https://github.com/defenseunicorns/terraform-provider-uds/issues/403)) ([1bbf861](https://github.com/defenseunicorns/terraform-provider-uds/commit/1bbf86197c2706cc9b149e1539a19c9171dad62a))
+* **deps:** update support-deps ([#405](https://github.com/defenseunicorns/terraform-provider-uds/issues/405)) ([5889b2b](https://github.com/defenseunicorns/terraform-provider-uds/commit/5889b2b63535af4ac80336ced702be4b298d2a1a))
+* **deps:** update zarf to v1 ([#397](https://github.com/defenseunicorns/terraform-provider-uds/issues/397)) ([bc1345e](https://github.com/defenseunicorns/terraform-provider-uds/commit/bc1345e98c9be2bb1a472ce4f5a3238f76e17477))
+* upgrade zarf to v1.0.1 ([#400](https://github.com/defenseunicorns/terraform-provider-uds/issues/400)) ([424e11b](https://github.com/defenseunicorns/terraform-provider-uds/commit/424e11b73fc587b26cdeee893b7b6dc17f1d42da))
+
+## [0.8.1](https://github.com/defenseunicorns/terraform-provider-uds/compare/v0.8.0...v0.8.1) (2026-11-04)
+
+
+### Miscellaneous
+
+* **deps:** update support-deps ([#392](https://github.com/defenseunicorns/terraform-provider-uds/issues/392)) ([6e7d995](https://github.com/defenseunicorns/terraform-provider-uds/commit/6e7d9952ca36796c8019e21ffaf35e79d2961e07))
+
+## [0.8.0](https://github.com/defenseunicorns/terraform-provider-uds/compare/v0.7.1...v0.8.0) (2026-11-03)
+
+
+### Features
+
+* support zarf v1beta1 schema ([#388](https://github.com/defenseunicorns/terraform-provider-uds/issues/388)) ([d41fd2c](https://github.com/defenseunicorns/terraform-provider-uds/commit/d41fd2c7ea5123e456560fbcbd02c4a8aec11a03))
+
+
+### Miscellaneous
+
+* **deps:** update application dependencies to v4.1.6 [security] ([#389](https://github.com/defenseunicorns/terraform-provider-uds/issues/389)) ([3dae80f](https://github.com/defenseunicorns/terraform-provider-uds/commit/3dae80f23a6af898977ac1fb8743f370a23e2eec))
+* **deps:** update application-deps ([#383](https://github.com/defenseunicorns/terraform-provider-uds/issues/383)) ([43c02c8](https://github.com/defenseunicorns/terraform-provider-uds/commit/43c02c8030625fd960540a6ab3d145742ef029ae))
+* **deps:** update zarf to v0.89.0 ([#387](https://github.com/defenseunicorns/terraform-provider-uds/issues/387)) ([de557d9](https://github.com/defenseunicorns/terraform-provider-uds/commit/de557d9e57e0ac8ff656952029d7dcdc8e65b9de))
+* **deps:** update zarf yaml schema to v0.89.0 in tests ([f46a234](https://github.com/defenseunicorns/terraform-provider-uds/commit/f46a234d95b2d95bead46478f48b40c18dfba923))
+
+## [0.7.1](https://github.com/defenseunicorns/terraform-provider-uds/compare/v0.7.0...v0.7.1) (2026-10-21)
+
+
+### Miscellaneous
+
+* **ci:** validate Renovate configuration ([#367](https://github.com/defenseunicorns/terraform-provider-uds/issues/367)) ([0e8ce01](https://github.com/defenseunicorns/terraform-provider-uds/commit/0e8ce0183faa21b1b9c83c5ac2c65b58db36d0bf))
+* **deps:** update application-deps ([#379](https://github.com/defenseunicorns/terraform-provider-uds/issues/379)) ([42f62e9](https://github.com/defenseunicorns/terraform-provider-uds/commit/42f62e94d6d0e4bc3db41559f6156c097ebf882c))
+* **deps:** update support-deps ([#378](https://github.com/defenseunicorns/terraform-provider-uds/issues/378)) ([5c7b328](https://github.com/defenseunicorns/terraform-provider-uds/commit/5c7b328994a4ddd620875bdead087776ff537e8e))
+* update go to address CVE-2026-111943  [#381](https://github.com/defenseunicorns/terraform-provider-uds/issues/381) ([87d4171](https://github.com/defenseunicorns/terraform-provider-uds/commit/87d417191222d8c31568f7b687ea2e50af5a85a2))
+
+## [0.7.0](https://github.com/defenseunicorns/terraform-provider-uds/compare/v0.6.0...v0.7.0) (2026-10-16)
+
+
+### ⚠ BREAKING CHANGES
+
+* Signature verification is enabled by default and now requires a public key or keyless verification policy. Unsigned packages fail verification during plan/apply unless verify=false is explicitly configured. This primarily affects unsigned packages; signed packages already failed verification without verification material.
+
+### Bug Fixes
+
+* concurrent uds_package deployments race the shared zarf cache ([4c14af0](https://github.com/defenseunicorns/terraform-provider-uds/commit/4c14af04368096c0f564c1a90c23737d95f96e1a))
+* ensure signature verification fails on unsigned packages ([#368](https://github.com/defenseunicorns/terraform-provider-uds/issues/368)) ([c6b2d24](https://github.com/defenseunicorns/terraform-provider-uds/commit/c6b2d2432b67a17fc9dec81221031f3a21d753fb))
+* verify package signatures before removing components during update ([#369](https://github.com/defenseunicorns/terraform-provider-uds/issues/369)) ([618f13d](https://github.com/defenseunicorns/terraform-provider-uds/commit/618f13dae22c36e940060c0ba63fed6a8156c239))
+
+
+### Miscellaneous
+
+* **deps:** update application dependencies to v0.4.1 [security] ([#373](https://github.com/defenseunicorns/terraform-provider-uds/issues/373)) ([5ccec67](https://github.com/defenseunicorns/terraform-provider-uds/commit/5ccec67946aad71646521abac1cb913646b39b62))
+* **deps:** update application-deps ([#372](https://github.com/defenseunicorns/terraform-provider-uds/issues/372)) ([a9871f5](https://github.com/defenseunicorns/terraform-provider-uds/commit/a9871f520b5c34f14a638d03f2e77cc995292f1c))
+* **deps:** update zarf to v0.88.0- [#377](https://github.com/defenseunicorns/terraform-provider-uds/issues/377) ([4c14af0](https://github.com/defenseunicorns/terraform-provider-uds/commit/4c14af04368096c0f564c1a90c23737d95f96e1a))
+
+## [0.6.0](https://github.com/defenseunicorns/terraform-provider-uds/compare/v0.5.4...v0.6.0) (2026-10-05)
+
+
+### ⚠ BREAKING CHANGES
+
+* uds_package no longer attempts to manage existing package deployments whose deployed name differs from the configured source package's canonical metadata.name. Previously deployed packages who's name's were overridden, for example by uds-cli, cannot be imported by the provider and must be migrated externally before they can be managed under their canonical identity.
+
+### Bug Fixes
+
+* reject import/management of packages deployed with overridden package name ([#343](https://github.com/defenseunicorns/terraform-provider-uds/issues/343)) ([08be99e](https://github.com/defenseunicorns/terraform-provider-uds/commit/08be99e8bcc3bd1f525e67622f7c11ec7d8878c5))
+
+
+### Miscellaneous
+
+* add cleaner signature verification example ([#366](https://github.com/defenseunicorns/terraform-provider-uds/issues/366)) ([7b1506f](https://github.com/defenseunicorns/terraform-provider-uds/commit/7b1506fbf07cb7d90709758a53b4ae7ff709c831))
+* **deps:** update application-deps ([#354](https://github.com/defenseunicorns/terraform-provider-uds/issues/354)) ([fe1a92d](https://github.com/defenseunicorns/terraform-provider-uds/commit/fe1a92d5a88cd2ba53397b758f9f3fb87582d49a))
+* **deps:** update application-deps to v0.37.1 ([#360](https://github.com/defenseunicorns/terraform-provider-uds/issues/360)) ([19b0a1c](https://github.com/defenseunicorns/terraform-provider-uds/commit/19b0a1cda55b8280f5db857b9383755929819351))
+* **deps:** update support-deps ([#352](https://github.com/defenseunicorns/terraform-provider-uds/issues/352)) ([94cef75](https://github.com/defenseunicorns/terraform-provider-uds/commit/94cef75dfd0e40515937eb76544f2a14c208bd19))
+* **deps:** update support-deps ([#357](https://github.com/defenseunicorns/terraform-provider-uds/issues/357)) ([395064c](https://github.com/defenseunicorns/terraform-provider-uds/commit/395064c139770eb19b2c53f88b511c32be5a9706))
+* **deps:** update support-deps ([#359](https://github.com/defenseunicorns/terraform-provider-uds/issues/359)) ([c4b6476](https://github.com/defenseunicorns/terraform-provider-uds/commit/c4b6476712d8fcbf5faa0e79283acd92e38d1ced))
+* **deps:** update support-deps ([#362](https://github.com/defenseunicorns/terraform-provider-uds/issues/362)) ([9c6658d](https://github.com/defenseunicorns/terraform-provider-uds/commit/9c6658d0f66e854b199aabfee67bbd72442ddebf))
+* **deps:** update support-deps ([#363](https://github.com/defenseunicorns/terraform-provider-uds/issues/363)) ([3696091](https://github.com/defenseunicorns/terraform-provider-uds/commit/369609149ff08062f788d87a9bac230d9d3fe039))
+* **deps:** update zarf to v0.87.0 ([#364](https://github.com/defenseunicorns/terraform-provider-uds/issues/364)) ([dca1898](https://github.com/defenseunicorns/terraform-provider-uds/commit/dca18984fe4cc3145ac0c604cfc5790f008263ef))
+* improve developer task ergonomics ([#355](https://github.com/defenseunicorns/terraform-provider-uds/issues/355)) ([6b44ec3](https://github.com/defenseunicorns/terraform-provider-uds/commit/6b44ec350b66975e38350e6d913410a37734ae00))
+* switch to airgap version of uds-k3d ([#358](https://github.com/defenseunicorns/terraform-provider-uds/issues/358)) ([edd5a2c](https://github.com/defenseunicorns/terraform-provider-uds/commit/edd5a2c359ecd41d3694f9657690052aeee23fa4))
+
+## [0.5.4](https://github.com/defenseunicorns/terraform-provider-uds/compare/v0.5.3...v0.5.4) (2026-09-18)
+
+
+### Miscellaneous
+
+* **deps:** update support dependencies to v1.13.0 ([#351](https://github.com/defenseunicorns/terraform-provider-uds/issues/351)) ([804f6d6](https://github.com/defenseunicorns/terraform-provider-uds/commit/804f6d669ae23cc1ca0052088614b911bc7760b8))
+* **deps:** update support dependencies to v2 ([#349](https://github.com/defenseunicorns/terraform-provider-uds/issues/349)) ([1dc19f2](https://github.com/defenseunicorns/terraform-provider-uds/commit/1dc19f25bb6927d429563ed5d062814e3aeeb5cb))
+* **deps:** update support dependencies to v2026.9.10 ([#350](https://github.com/defenseunicorns/terraform-provider-uds/issues/350)) ([a4fa0b4](https://github.com/defenseunicorns/terraform-provider-uds/commit/a4fa0b4e7ed862f35b539f0b3af54f5de5403f9d))
+* **deps:** update support dependencies to v2026.9.5 ([#346](https://github.com/defenseunicorns/terraform-provider-uds/issues/346)) ([059cd42](https://github.com/defenseunicorns/terraform-provider-uds/commit/059cd4291cc28a260a5412bab56a1f5e091da2d3))
+* **deps:** update support dependencies to v2026.9.9 ([#348](https://github.com/defenseunicorns/terraform-provider-uds/issues/348)) ([c95efd6](https://github.com/defenseunicorns/terraform-provider-uds/commit/c95efd69a6d0ac1c3c5a82b8bbac8992e5e94269))
+* **deps:** update support-deps ([#342](https://github.com/defenseunicorns/terraform-provider-uds/issues/342)) ([39bf654](https://github.com/defenseunicorns/terraform-provider-uds/commit/39bf654874325b2c234fcfe6b00155debb3848ec))
+* **deps:** update support-deps ([#345](https://github.com/defenseunicorns/terraform-provider-uds/issues/345)) ([fa03110](https://github.com/defenseunicorns/terraform-provider-uds/commit/fa031109e87f92e076f05d83c121675292312559))
+* **deps:** update support-deps ([#347](https://github.com/defenseunicorns/terraform-provider-uds/issues/347)) ([8b11b68](https://github.com/defenseunicorns/terraform-provider-uds/commit/8b11b687fa57d3a43d07d6cd3f48b03d8490fc3e))
+* **deps:** update zarf to v0.86.0 ([#353](https://github.com/defenseunicorns/terraform-provider-uds/issues/353)) ([af80293](https://github.com/defenseunicorns/terraform-provider-uds/commit/af80293706f0556c02da7fd3b1d423466a3c6097))
+
 ## [0.5.3](https://github.com/defenseunicorns/terraform-provider-uds/compare/v0.5.2...v0.5.3) (2026-09-04)
 
 
