@@ -73,7 +73,6 @@ func buildZarfValuesFixture(t *testing.T) string {
 		"--features", "values=true",
 		"--output", outputDir,
 		"--skip-sbom",
-		"--no-progress",
 	)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -106,7 +105,6 @@ func buildZarfLifecycleFixture(t *testing.T) string {
 		"--confirm",
 		"--output", outputDir,
 		"--skip-sbom",
-		"--no-progress",
 	)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -172,7 +170,6 @@ func buildFailedPackageFixture(t *testing.T) string {
 		"--confirm",
 		"--output", outputDir,
 		"--skip-sbom",
-		"--no-progress",
 	)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -217,7 +214,6 @@ func buildMutableDigestFixture(t *testing.T, variant string) string {
 		"--confirm",
 		"--output", outputDir,
 		"--skip-sbom",
-		"--no-progress",
 	)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
