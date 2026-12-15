@@ -22,6 +22,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Unlike the framework-based acceptance tests, this test exercises the built
+// provider executable through OpenTofu to cover startup and embedded Zarf actions.
 func TestAccEmbeddedZarf(t *testing.T) {
 	if os.Getenv("TF_ACC") == "" {
 		t.Skip("acceptance test requires TF_ACC")
