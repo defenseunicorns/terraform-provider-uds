@@ -28,10 +28,10 @@ import (
 
 const (
 	// renovate: datasource=github-tags depName=zarf-dev/zarf
-	initPackageVersion = "v1.1.0"
+	initPackageVersion = "v1.1.1"
 
 	// renovate: datasource=github-tags depName=zarf-dev/zarf
-	betaInitPackageVersion = "v1.1.0"
+	betaInitPackageVersion = "v1.1.1"
 
 	// renovate: datasource=docker depName=ghcr.io/defenseunicorns/packages/uds/core-crds versioning=semver extractVersion=^(?<version>.*)-upstream$
 	udsCoreCRDsPackageVersion = "1.18.0"
