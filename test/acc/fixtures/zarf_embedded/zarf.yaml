@@ -1,0 +1,52 @@
+# Copyright 2026 Defense Unicorns
+# SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Defense-Unicorns-Commercial
+
+kind: ZarfPackageConfig
+metadata:
+  name: embedded-zarf-actions
+  version: 0.1.0
+  yolo: true
+
+components:
+  - name: embedded-zarf-actions
+    required: true
+    manifests:
+      - name: embedded-zarf-marker
+        namespace: default
+        files:
+          - chart/templates/marker.yaml
+    actions:
+      onDeploy:
+        after:
+          - description: Push the synthetic RPM image with Crane
+            cmd: ./zarf tools registry push --insecure rpm-image.tar "$FIXTURE_REGISTRY/rpm-image:1.0"
+          - description: List the image tag through ORAS
+            cmd: tags=$(./zarf tools registry ls --plain-http "$FIXTURE_REGISTRY/rpm-image") && test "$tags" = '1.0'
+          - description: Create a signed package with its SBOM enabled
+            cmd: ./zarf package create nested --confirm --plain-http --signing-key fixture.key --signing-key-pass fixture --tlog-upload=false
+          - description: Verify the package SBOM contains the expected RPM
+            cmd: >-
+              ./zarf package inspect sbom "zarf-package-embedded-zarf-sbom-$FIXTURE_ARCH-0.1.0.tar.zst" --output package-sbom &&
+              ./zarf tools yq -e '.artifacts[] | select(.name == "uds-sbom-fixture" and .type == "rpm") | .version == "1.0-1"'
+              package-sbom/embedded-zarf-sbom/*.json
+          - description: Verify the standalone Syft CLI also catalogs the RPM
+            cmd: >-
+              ./zarf tools sbom docker-archive:rpm-image.tar -o syft-json > tools-sbom.json &&
+              ./zarf tools yq -e '.artifacts[] | select(.name == "uds-sbom-fixture" and .type == "rpm") | .version == "1.0-1"'
+              tools-sbom.json
+          - description: Publish the signed Zarf package
+            cmd: ./zarf package publish "zarf-package-embedded-zarf-sbom-$FIXTURE_ARCH-0.1.0.tar.zst" "oci://$FIXTURE_REGISTRY/packages" --plain-http
+          - description: Pull the package with signature verification
+            cmd: >-
+              ./zarf package pull "oci://$FIXTURE_REGISTRY/packages/embedded-zarf-sbom:0.1.0" --plain-http --output-directory pulled
+              --key fixture.pub --verify=always
+          - description: Render a chart through the embedded Helm CLI
+            cmd: >-
+              ./zarf tools helm template marker "$FIXTURE_CHART" > rendered.yaml &&
+              ./zarf tools yq -e '.metadata.name == "embedded-zarf-marker"' rendered.yaml
+          - description: Read the deployed fixture marker through the embedded kubectl CLI
+            cmd: marker=$(./zarf tools kubectl get configmap embedded-zarf-marker -n default -o jsonpath='{.data.marker}') && test "$marker" = 'present'
+          - description: The K9s stub reports that monitor is unsupported
+            cmd: >-
+              status=0; ./zarf tools monitor > monitor.log 2>&1 || status=$?;
+              test "$status" -eq 1 && grep -F 'K9s is not supported by the UDS provider' monitor.log

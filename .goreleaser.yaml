@@ -17,6 +17,8 @@ builds:
   - env:
       - CGO_ENABLED=0
     mod_timestamp: "{{ .CommitTimestamp }}"
+    tags:
+      - disable_grpc_modules
     flags:
       - -trimpath
     ldflags:
