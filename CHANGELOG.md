@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.10.0](https://github.com/defenseunicorns/terraform-provider-uds/compare/v0.9.1...v0.10.0) (2026-12-16)
+
+
+### ⚠ BREAKING CHANGES
+
+* reduce binary size by 15 percent and remove k9s ([#413](https://github.com/defenseunicorns/terraform-provider-uds/issues/413))
+
+### Miscellaneous
+
+* reduce binary size by 15 percent and remove k9s ([#413](https://github.com/defenseunicorns/terraform-provider-uds/issues/413)) ([01a12a7](https://github.com/defenseunicorns/terraform-provider-uds/commit/01a12a7b19a23bae2a9f76db42afd8ad27da7366))
+
 ## [0.9.1](https://github.com/defenseunicorns/terraform-provider-uds/compare/v0.9.0...v0.9.1) (2026-12-04)
 
 
