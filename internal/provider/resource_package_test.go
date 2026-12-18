@@ -162,6 +162,78 @@ func TestPackageResource_GetPackageSourceRemoteOptions(t *testing.T) {
 	})
 }
 
+const (
+	testDigestA = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	testDigestB = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+)
+
+func TestPackageResource_ResolvePackageSourceDigest(t *testing.T) {
+	t.Run("passes architecture and remote options", func(t *testing.T) {
+		model := NewTestPackageResourceModel(WithArchitecture("arm64"))
+		mockPackager := &MockPackager{}
+		mockPackager.On("PackageDigest", mock.Anything, model.Source.ValueString(), mock.MatchedBy(func(opts zarfPackager.PackageDigestOptions) bool {
+			return opts.Architecture == "arm64" && opts.RemoteOptions.InsecureSkipTLSVerify
+		})).Return(testDigestA, nil).Once()
+		r := NewPackageResource(&udsProviderConfig{InsecureSkipTLSVerification: true}, mockPackager, nil, nil).(*PackageResource)
+
+		digest, err := r.resolvePackageSourceDigest(context.Background(), model)
+		require.NoError(t, err)
+		assert.Equal(t, testDigestA, digest.ValueString())
+		mockPackager.AssertExpectations(t)
+	})
+
+	t.Run("uses local path override", func(t *testing.T) {
+		model := NewTestPackageResourceModel()
+		tempDir := t.TempDir()
+		overridePath := filepath.Join(tempDir, getPackageOverrideName(model))
+		require.NoError(t, os.WriteFile(overridePath, []byte("package"), 0o600))
+		mockPackager := &MockPackager{}
+		mockPackager.On("PackageDigest", mock.Anything, overridePath, mock.Anything).Return(testDigestA, nil).Once()
+		r := NewPackageResource(&udsProviderConfig{LocalPathOverride: tempDir}, mockPackager, nil, nil).(*PackageResource)
+
+		digest, err := r.resolvePackageSourceDigest(context.Background(), model)
+		require.NoError(t, err)
+		assert.Equal(t, testDigestA, digest.ValueString())
+		mockPackager.AssertExpectations(t)
+	})
+
+	for name, option := range map[string]PackageResourceModelDataOption{
+		"unknown source":       func(model *PackageResourceModel) { model.Source = types.StringUnknown() },
+		"unknown architecture": func(model *PackageResourceModel) { model.Architecture = types.StringUnknown() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			mockPackager := &MockPackager{}
+			r := NewPackageResource(&udsProviderConfig{}, mockPackager, nil, nil).(*PackageResource)
+			digest, err := r.resolvePackageSourceDigest(context.Background(), NewTestPackageResourceModel(option))
+			require.NoError(t, err)
+			assert.True(t, digest.IsUnknown())
+			mockPackager.AssertNotCalled(t, "PackageDigest", mock.Anything, mock.Anything, mock.Anything)
+		})
+	}
+}
+
+func TestPinOCISourceToDigest(t *testing.T) {
+	immutable := "oci://registry.example.com/team/package@" + testDigestA
+	for source, want := range map[string]string{
+		"oci://registry.example.com/team/package:dev": immutable,
+		immutable:                     immutable,
+		"./zarf-package-test.tar.zst": "./zarf-package-test.tar.zst",
+	} {
+		got, err := pinOCISourceToDigest(source, types.StringValue(testDigestA))
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+}
+
+func TestVerifyLoadedSourceDigest(t *testing.T) {
+	pkgLayout := newValidLoadPackageResult(t).Layout
+	pkgLayout.SetRegistryDigest("sha256:actual")
+	require.NoError(t, verifyLoadedSourceDigest(types.StringValue("sha256:actual"), pkgLayout))
+	err := verifyLoadedSourceDigest(types.StringValue("sha256:planned"), pkgLayout)
+	require.ErrorContains(t, err, "package source changed after planning")
+	require.ErrorContains(t, err, "create a new plan")
+}
+
 type MockCluster struct {
 	mock.Mock
 }
@@ -294,6 +366,11 @@ func (m *MockPackager) LoadPackage(ctx context.Context, source string, opts pack
 	return args.Get(0).(*layout.PackageLayout), args.Error(1)
 }
 
+func (m *MockPackager) PackageDigest(ctx context.Context, source string, opts packager.PackageDigestOptions) (string, error) {
+	args := m.Called(ctx, source, opts)
+	return args.String(0), args.Error(1)
+}
+
 func (m *MockPackager) GetPackageFromSourceOrCluster(ctx context.Context, cluster *zarfCluster.Cluster, src string, namespaceOverride string, opts zarfPackager.LoadOptions) (_ zarfAPI.Package, err error) {
 	args := m.Called(ctx, cluster, src, namespaceOverride, opts)
 	return args.Get(0).(zarfAPI.Package), args.Error(1)
@@ -338,6 +415,12 @@ func WithSource(source string) PackageResourceModelDataOption {
 func WithArchitecture(arch string) PackageResourceModelDataOption {
 	return func(model *PackageResourceModel) {
 		model.Architecture = types.StringValue(arch)
+	}
+}
+
+func WithSourceDigest(digest string) PackageResourceModelDataOption {
+	return func(model *PackageResourceModel) {
+		model.SourceDigest = types.StringValue(digest)
 	}
 }
 
@@ -463,6 +546,18 @@ func WithDeployedState() PackageResourceModelDataOption {
 	}
 }
 
+func WithDeployedPackageIdentity(name string) PackageResourceModelDataOption {
+	return func(model *PackageResourceModel) {
+		model.ID = types.StringValue(computePackageID(model.Namespace.ValueString(), name))
+		model.Name = types.StringValue(name)
+		if !model.Metadata.IsNull() && !model.Metadata.IsUnknown() {
+			attributes := model.Metadata.Attributes()
+			attributes["name"] = types.StringValue(name)
+			model.Metadata = types.ObjectValueMust(packageMetadataAttrTypes, attributes)
+		}
+	}
+}
+
 // buildTestState serializes model into a tfsdk.State using the resource schema.
 // Use for handler-level tests that call r.Create/Read/Update/Delete directly.
 func buildTestState(t *testing.T, r *PackageResource, model PackageResourceModel) tfsdk.State {
@@ -553,6 +648,7 @@ func testDynamicStringValues(values map[string]string) types.Dynamic {
 func NewTestPackageResourceModel(options ...PackageResourceModelDataOption) PackageResourceModel {
 	model := PackageResourceModel{
 		Source:                types.StringValue("oci://ghcr.io/defenseunicorns/packages/test:latest"),
+		SourceDigest:          types.StringNull(),
 		Architecture:          types.StringValue(runtime.GOARCH),
 		SignatureVerification: types.ObjectNull(signatureVerificationAttrTypes),
 		Timeouts:              nullTimeoutsValue(),
@@ -1408,6 +1504,7 @@ func TestPackageResource_CreateRecoveryPreservesState(t *testing.T) {
 			state := requirePackageState(t, resp.State)
 			assert.Equal(t, computePackageID("", "test-package"), state.ID.ValueString())
 			assert.Equal(t, "amd64", state.Architecture.ValueString())
+			assert.Equal(t, tc.digest, state.SourceDigest.ValueString())
 			expectedStatus := tc.expectedStatus
 			if expectedStatus == "" {
 				expectedStatus = "Failed"
@@ -1458,6 +1555,7 @@ func TestPackageResource_CreateSuccessfulDeploymentRefreshesState(t *testing.T) 
 	state := requirePackageState(t, resp.State)
 	assert.Equal(t, "arm64", state.Architecture.ValueString())
 	assert.Equal(t, []string{"test-optional-default-component-0"}, mustStringSetElements(t, state.OptionalComponents))
+	assert.Equal(t, "sha256:created", state.SourceDigest.ValueString())
 	assertPackageMetadata(t, state.Metadata, "Succeeded", 8, "sha256:created")
 }
 
@@ -1601,7 +1699,11 @@ func TestPackageResource_UpdateWithoutStateSecretIsBlocked(t *testing.T) {
 	mockPackageComponentFilter := &MockPackageComponentFilter{}
 
 	packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, mockCluster).(*PackageResource)
-	stateModel := NewTestPackageResourceModel(WithTimeout("30m"), WithDeployedState())
+	stateModel := NewTestPackageResourceModel(
+		WithTimeout("30m"),
+		WithDeployedState(),
+		WithDeployedPackageIdentity("test-package"),
+	)
 	planModel := stateModel
 	planModel.Source = types.StringValue("oci://ghcr.io/defenseunicorns/packages/test:updated")
 
@@ -2477,6 +2579,65 @@ func TestPackageResource_Create_SourceAttribute(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPackageResource_LoadPackageLayoutPinsOCIToPlannedDigest(t *testing.T) {
+	const mutableSource = "oci://registry.example.com/team/package:dev"
+	const immutableSource = "oci://registry.example.com/team/package@" + testDigestA
+	pkgLayout := newValidLoadPackageResult(t).Layout
+	pkgLayout.SetRegistryDigest(testDigestA)
+	mockPackager := &MockPackager{}
+	mockPackager.On("LoadPackage", mock.Anything, immutableSource, mock.MatchedBy(func(opts zarfPackager.LoadOptions) bool {
+		return opts.Architecture == runtime.GOARCH
+	})).Return(pkgLayout, nil).Once()
+	r := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: true}, mockPackager, nil, nil).(*PackageResource)
+
+	loaded, err := r.loadPackageLayoutFromSource(context.Background(), NewTestPackageResourceModel(
+		WithSource(mutableSource),
+		WithSourceDigest(testDigestA),
+	))
+
+	require.NoError(t, err)
+	assert.Same(t, pkgLayout, loaded)
+	mockPackager.AssertExpectations(t)
+}
+
+func TestPackageResource_LoadPackageLayoutDefersDigestWhenPlanValidationDisabled(t *testing.T) {
+	const mutableSource = "oci://registry.example.com/team/package:dev"
+	pkgLayout := newValidLoadPackageResult(t).Layout
+	pkgLayout.SetRegistryDigest(testDigestB)
+	mockPackager := &MockPackager{}
+	mockPackager.On("LoadPackage", mock.Anything, mutableSource, mock.Anything).Return(pkgLayout, nil).Once()
+	r := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: false}, mockPackager, nil, nil).(*PackageResource)
+
+	loaded, err := r.loadPackageLayoutFromSource(context.Background(), NewTestPackageResourceModel(
+		WithSource(mutableSource),
+		WithSourceDigest(testDigestA),
+	))
+
+	require.NoError(t, err)
+	assert.Same(t, pkgLayout, loaded)
+	mockPackager.AssertExpectations(t)
+}
+
+func TestPackageResource_CreateRejectsSourceChangedAfterPlanBeforeDeploy(t *testing.T) {
+	tempDir := t.TempDir()
+	packagePath := filepath.Join(tempDir, "zarf-package-test.tar.zst")
+	require.NoError(t, os.WriteFile(packagePath, []byte("changed package"), 0o600))
+	pkgLayout := newValidLoadPackageResult(t).Layout
+	pkgLayout.SetRegistryDigest(testDigestB)
+	mockPackager := &MockPackager{}
+	mockPackager.On("LoadPackage", mock.Anything, packagePath, mock.Anything).Return(pkgLayout, nil).Once()
+	r := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: true}, mockPackager, nil, nil).(*PackageResource)
+
+	_, err := r.deployAsNew(testCtx(t), NewTestPackageResourceModel(
+		WithSource(packagePath),
+		WithSourceDigest(testDigestA),
+	))
+
+	require.ErrorContains(t, err, "package source changed after planning")
+	mockPackager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
+	mockPackager.AssertExpectations(t)
 }
 
 func TestPackageResource_validateUniqueVarNames(t *testing.T) {
@@ -4345,9 +4506,11 @@ func TestPackageResource_UpdateSuccessfulDeploymentRefreshesState(t *testing.T) 
 	mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
 
 	packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, mockCluster).(*PackageResource)
-	stateModel := NewTestPackageResourceModel(WithTimeout("30m"), WithDeployedState())
-	stateModel.ID = types.StringValue(packageLayout.Definition().Metadata.Name)
-	stateModel.Name = types.StringValue(packageLayout.Definition().Metadata.Name)
+	stateModel := NewTestPackageResourceModel(
+		WithTimeout("30m"),
+		WithDeployedState(),
+		WithDeployedPackageIdentity(packageLayout.Definition().Metadata.Name),
+	)
 	planModel := stateModel
 	WithNamespace("updated")(&planModel)
 	// Conflict with the cluster values above to prove known planned values win.
@@ -4361,6 +4524,7 @@ func TestPackageResource_UpdateSuccessfulDeploymentRefreshesState(t *testing.T) 
 	updated := requirePackageState(t, resp.State)
 	assert.Equal(t, "arm64", updated.Architecture.ValueString())
 	assert.Equal(t, []string{"test-optional-default-component-0"}, mustStringSetElements(t, updated.OptionalComponents))
+	assert.Equal(t, "sha256:updated", updated.SourceDigest.ValueString())
 	assertPackageMetadata(t, updated.Metadata, "Succeeded", 10, "sha256:updated")
 }
 
@@ -4376,9 +4540,11 @@ func TestPackageResource_UpdateFailedDeploymentDoesNotReplaceStateOrRemove(t *te
 	mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
 
 	packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, mockCluster).(*PackageResource)
-	stateModel := NewTestPackageResourceModel(WithTimeout("30m"), WithDeployedState())
-	stateModel.ID = types.StringValue(packageLayout.Definition().Metadata.Name)
-	stateModel.Name = types.StringValue(packageLayout.Definition().Metadata.Name)
+	stateModel := NewTestPackageResourceModel(
+		WithTimeout("30m"),
+		WithDeployedState(),
+		WithDeployedPackageIdentity(packageLayout.Definition().Metadata.Name),
+	)
 	planModel := stateModel
 	WithNamespace("updated")(&planModel)
 
@@ -4392,8 +4558,7 @@ func TestPackageResource_UpdateFailedDeploymentDoesNotReplaceStateOrRemove(t *te
 
 func TestModifyPlan_TimeoutOnlyChangePreservesComputedState(t *testing.T) {
 	mockPackager := &MockPackager{}
-	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).
-		Return((*layout.PackageLayout)(nil), errors.New("package source unavailable"))
+	mockPackager.On("PackageDigest", mock.Anything, mock.Anything, mock.Anything).Return("sha256:unchanged", nil).Once()
 	r := NewPackageResource(
 		&udsProviderConfig{ValidatePackagesOnPlan: true},
 		mockPackager,
@@ -4403,6 +4568,7 @@ func TestModifyPlan_TimeoutOnlyChangePreservesComputedState(t *testing.T) {
 	stateModel := NewTestPackageResourceModel(
 		WithTimeout("30m"),
 		WithDeployedState(),
+		WithSourceDigest("sha256:unchanged"),
 		WithOptionalComponents([]string{}),
 	)
 	planModel := stateModel
@@ -4414,6 +4580,7 @@ func TestModifyPlan_TimeoutOnlyChangePreservesComputedState(t *testing.T) {
 	planModel.Metadata = types.ObjectUnknown(packageMetadataAttrTypes)
 	planModel.ConnectStrings = types.SetUnknown(types.ObjectType{AttrTypes: connectStringAttrTypes})
 	planModel.SetVariables = types.MapUnknown(types.StringType)
+	planModel.SourceDigest = types.StringUnknown()
 
 	plan := buildTestPlan(t, r, planModel)
 	resp := resource.ModifyPlanResponse{Plan: plan}
@@ -4436,11 +4603,162 @@ func TestModifyPlan_TimeoutOnlyChangePreservesComputedState(t *testing.T) {
 	assert.Equal(t, stateModel.ConnectStrings, updatedPlan.ConnectStrings)
 	assert.Equal(t, stateModel.SetVariables, updatedPlan.SetVariables)
 	mockPackager.AssertNotCalled(t, "LoadPackage", mock.Anything, mock.Anything, mock.Anything)
+	mockPackager.AssertExpectations(t)
+}
+
+func TestModifyPlan_SourceDigestLifecycle(t *testing.T) {
+	tests := []struct {
+		name           string
+		source         string
+		stateDigest    types.String
+		resolvedDigest string
+		timeout        string
+		stateOnly      bool
+	}{
+		{
+			name:           "unchanged tagged OCI digest produces no update",
+			stateDigest:    types.StringValue(testDigestA),
+			resolvedDigest: testDigestA,
+		},
+		{
+			name:           "changed tagged OCI digest produces update with same package version",
+			stateDigest:    types.StringValue(testDigestA),
+			resolvedDigest: testDigestB,
+		},
+		{
+			name:           "digest pinned OCI source remains stable",
+			source:         "oci://registry.example.com/team/package@" + testDigestA,
+			stateDigest:    types.StringValue(testDigestA),
+			resolvedDigest: testDigestA,
+		},
+		{
+			name:           "timeout only change does not redeploy",
+			stateDigest:    types.StringValue(testDigestA),
+			resolvedDigest: testDigestA,
+			timeout:        "45m",
+			stateOnly:      true,
+		},
+		{
+			name:           "digest change is not discarded alongside timeout change",
+			stateDigest:    types.StringValue(testDigestA),
+			resolvedDigest: testDigestB,
+			timeout:        "45m",
+		},
+		{
+			name:           "legacy state without source digest visibly converges",
+			stateDigest:    types.StringNull(),
+			resolvedDigest: testDigestA,
+		},
+		{
+			name:           "external digest drift is repaired",
+			stateDigest:    types.StringValue(testDigestB),
+			resolvedDigest: testDigestA,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			source := tc.source
+			if source == "" {
+				source = "oci://registry.example.com/team/package:dev"
+			}
+			timeout := tc.timeout
+			if timeout == "" {
+				timeout = "30m"
+			}
+			mockPackager := &MockPackager{}
+			mockPackager.On("PackageDigest", mock.Anything, source, mock.Anything).Return(tc.resolvedDigest, nil).Once()
+			if !tc.stateOnly {
+				mockPackager.On("LoadPackage", mock.Anything, source, mock.Anything).Return(newValidLoadPackageResult(t).Layout, nil).Once()
+			}
+			r := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: true}, mockPackager, nil, nil).(*PackageResource)
+
+			stateModel := NewTestPackageResourceModel(
+				WithSource(source),
+				WithTimeout("30m"),
+				WithDeployedState(),
+				WithDeployedPackageIdentity("test-package"),
+				WithOptionalComponents([]string{}),
+			)
+			stateModel.SourceDigest = tc.stateDigest
+			planModel := stateModel
+			WithTimeout(timeout)(&planModel)
+			planModel.SourceDigest = types.StringUnknown()
+			configModel := stateModel
+			WithTimeout(timeout)(&configModel)
+			configModel.SourceDigest = types.StringNull()
+
+			state := buildTestState(t, r, stateModel)
+			resp := resource.ModifyPlanResponse{Plan: buildTestPlan(t, r, planModel)}
+			r.ModifyPlan(context.Background(), resource.ModifyPlanRequest{
+				Config: buildTestConfig(t, r, configModel),
+				Plan:   resp.Plan,
+				State:  state,
+			}, &resp)
+
+			require.False(t, resp.Diagnostics.HasError(), "ModifyPlan diagnostics: %v", resp.Diagnostics)
+			var got PackageResourceModel
+			resp.Diagnostics.Append(resp.Plan.Get(context.Background(), &got)...)
+			require.False(t, resp.Diagnostics.HasError(), "plan decode diagnostics: %v", resp.Diagnostics)
+			assert.Equal(t, source, got.Source.ValueString(), "configured source must remain authored")
+			assert.Equal(t, tc.resolvedDigest, got.SourceDigest.ValueString())
+			assert.Equal(t, stateModel.ID, got.ID, "package ID must remain stable across digest updates")
+			assert.Equal(t, stateModel.Name, got.Name, "package name must remain stable across digest updates")
+			assert.Equal(t, stateModel.Kind, got.Kind, "package kind must remain stable across digest updates")
+			digestChanged := !types.StringValue(tc.resolvedDigest).Equal(tc.stateDigest)
+			assert.Equal(t, digestChanged, got.Metadata.IsUnknown())
+			diffs, err := resp.Plan.Raw.Diff(state.Raw)
+			require.NoError(t, err)
+			assert.Equal(t, digestChanged || timeout != "30m", len(diffs) > 0, "diffs: %v", diffs)
+			stateOnly, err := isStateOnlyUpdate(resp.Plan, state)
+			require.NoError(t, err)
+			assert.Equal(t, tc.stateOnly, stateOnly)
+			mockPackager.AssertExpectations(t)
+		})
+	}
+}
+
+func TestModifyPlan_SourceDigestResolutionFailureIsAttributedToSource(t *testing.T) {
+	mockPackager := &MockPackager{}
+	mockPackager.On("PackageDigest", mock.Anything, mock.Anything, mock.Anything).Return("", errors.New("registry unavailable")).Once()
+	r := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: true}, mockPackager, nil, nil).(*PackageResource)
+	model := newCreateLifecycleModel()
+	plan := buildTestPlan(t, r, model)
+	resp := resource.ModifyPlanResponse{Plan: plan}
+
+	r.ModifyPlan(context.Background(), resource.ModifyPlanRequest{
+		Config: buildTestConfig(t, r, model),
+		Plan:   plan,
+	}, &resp)
+
+	require.True(t, resp.Diagnostics.HasError())
+	assert.Equal(t, "Failed to resolve package source digest", resp.Diagnostics.Errors()[0].Summary())
+	assert.Contains(t, resp.Diagnostics.Errors()[0].Detail(), "registry unavailable")
+	mockPackager.AssertNotCalled(t, "LoadPackage", mock.Anything, mock.Anything, mock.Anything)
+	mockPackager.AssertExpectations(t)
+}
+
+func TestModifyPlan_PackageValidationDisabledSkipsDigestResolution(t *testing.T) {
+	mockPackager := &MockPackager{}
+	r := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: false}, mockPackager, nil, nil).(*PackageResource)
+	model := newCreateLifecycleModel()
+	plan := buildTestPlan(t, r, model)
+	resp := resource.ModifyPlanResponse{Plan: plan}
+
+	r.ModifyPlan(context.Background(), resource.ModifyPlanRequest{
+		Config: buildTestConfig(t, r, model),
+		Plan:   plan,
+	}, &resp)
+
+	require.False(t, resp.Diagnostics.HasError(), "%v", resp.Diagnostics)
+	mockPackager.AssertNotCalled(t, "PackageDigest", mock.Anything, mock.Anything, mock.Anything)
+	mockPackager.AssertNotCalled(t, "LoadPackage", mock.Anything, mock.Anything, mock.Anything)
 }
 
 func TestModifyPlan_RejectsPriorAliasWithoutClusterLookup(t *testing.T) {
 	packageLayout := newValidLoadPackageResult(t).Layout
 	packager := &MockPackager{}
+	packager.On("PackageDigest", mock.Anything, mock.Anything, mock.Anything).Return(testDigestA, nil).Once()
 	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil).Once()
 	cluster := &MockCluster{}
 	packageResource := NewPackageResource(
@@ -4499,6 +4817,7 @@ func TestModifyPlan_DefersPriorAliasWhenPackageValidationIsDisabled(t *testing.T
 func TestModifyPlan_UsesPriorIdentityForPlannedNamespaceReplacement(t *testing.T) {
 	packageLayout := newValidLoadPackageResult(t).Layout
 	packager := &MockPackager{}
+	packager.On("PackageDigest", mock.Anything, mock.Anything, mock.Anything).Return(testDigestA, nil).Once()
 	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(packageLayout, nil).Once()
 	cluster := &MockCluster{}
 	packageResource := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: true}, packager, nil, cluster).(*PackageResource)
@@ -4562,6 +4881,9 @@ func TestModifyPlan_DefersCanonicalCheckForUnknownSourceOrIncompletePriorIdentit
 			planModel := stateModel
 			planModel.Source = types.StringValue("oci://ghcr.io/defenseunicorns/packages/test:updated")
 			tc.config(&planModel, &stateModel)
+			if !planModel.Source.IsUnknown() {
+				packager.On("PackageDigest", mock.Anything, planModel.Source.ValueString(), mock.Anything).Return(testDigestA, nil).Once()
+			}
 			plan := buildTestPlan(t, packageResource, planModel)
 			resp := resource.ModifyPlanResponse{Plan: plan}
 
@@ -4574,12 +4896,14 @@ func TestModifyPlan_DefersCanonicalCheckForUnknownSourceOrIncompletePriorIdentit
 			require.False(t, resp.Diagnostics.HasError(), "plan diagnostics: %v", resp.Diagnostics)
 			packager.AssertNotCalled(t, "LoadPackage", mock.Anything, mock.Anything, mock.Anything)
 			cluster.AssertNotCalled(t, "NewWithWait", mock.Anything)
+			packager.AssertExpectations(t)
 		})
 	}
 }
 
 func TestModifyPlan_StateOnlyAndPackageChangeRunsPackageChecks(t *testing.T) {
 	mockPackager := &MockPackager{}
+	mockPackager.On("PackageDigest", mock.Anything, mock.Anything, mock.Anything).Return("sha256:resolved", nil).Once()
 	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).
 		Return((*layout.PackageLayout)(nil), errors.New("package source unavailable"))
 	r := NewPackageResource(
@@ -4805,6 +5129,109 @@ func TestDeployAsNewOrUpdate_OptionalComponentRemoval(t *testing.T) {
 	mockPackager.AssertCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
 }
 
+func TestDeployAsNewOrUpdate_RemovesRequiredComponentUsingLoadedDigestWhenPlanValidationDisabled(t *testing.T) {
+	oldPackage := newValidLoadPackageResult(t).Layout
+	definition := oldPackage.Definition()
+	removedComponent := definition.Components[0].Name
+	identity := testPackageIdentity("")
+	identity.Package = newLifecycleDeployedPackage(t, oldPackage, zarfState.DeployedComponent{Name: removedComponent})
+	definition.Components = definition.Components[1:]
+	newPackage := newTestPackageLayout(t, definition)
+	newPackage.SetRegistryDigest(testDigestB)
+
+	packager := &MockPackager{}
+	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(newPackage, nil).Once()
+	packager.On("Remove", mock.Anything, mock.MatchedBy(func(pkg zarfAPI.Package) bool {
+		return len(pkg.Components) == 1 && pkg.Components[0].Name == removedComponent
+	}), mock.Anything).Return(nil).Once()
+	packager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(zarfPackager.DeployResult{}, nil).Once()
+	cluster := &MockCluster{}
+	cluster.On("NewWithWait", mock.Anything).Return(newFakeCluster(), nil).Once()
+
+	oldPlan := NewTestPackageResourceModel(
+		WithDeployedState(),
+		WithDeployedPackageIdentity(identity.Name),
+		WithOptionalComponents([]string{}),
+		WithSourceDigest(testDigestA),
+	)
+	newPlan := oldPlan
+	newPlan.SourceDigest = types.StringUnknown()
+
+	r := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: false}, packager, udsPackager.NewPackageComponentFilter(), cluster).(*PackageResource)
+	result, err := r.deployAsNewOrUpdate(testCtx(t), newPlan, oldPlan, identity)
+
+	require.NoError(t, err)
+	assert.Equal(t, testDigestB, result.SourceDigest.ValueString())
+	packager.AssertExpectations(t)
+	cluster.AssertExpectations(t)
+}
+
+func TestDeployAsNewOrUpdate_RejectsPackageKindChange(t *testing.T) {
+	definition := newValidLoadPackageResult(t).Layout.Definition()
+	definition.Kind = zarfAPI.ZarfInitConfig
+	pkgLayout := newTestPackageLayout(t, definition)
+	pkgLayout.SetRegistryDigest(testDigestB)
+
+	mockPackager := &MockPackager{}
+	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(pkgLayout, nil).Once()
+	mockPackager.On("Deploy", mock.Anything, mock.Anything, mock.Anything).Return(packager.DeployResult{}, nil)
+
+	mockPackageComponentFilter := &MockPackageComponentFilter{}
+	mockPackageComponentFilter.On("ForDeploy", mock.Anything).Return(mock.Anything)
+
+	oldPlan := NewTestPackageResourceModel(WithDeployedState(), WithOptionalComponents([]string{}), WithSourceDigest(testDigestA))
+	oldPlan.Name = types.StringValue(definition.Metadata.Name)
+	oldPlan.Kind = types.StringValue(string(zarfAPI.ZarfPackageConfig))
+	newPlan := oldPlan
+	newPlan.Kind = types.StringUnknown()
+	newPlan.SourceDigest = types.StringValue(testDigestB)
+
+	packageResource := NewPackageResource(
+		&udsProviderConfig{ValidatePackagesOnPlan: true},
+		mockPackager,
+		mockPackageComponentFilter,
+		nil,
+	).(*PackageResource)
+
+	_, err := packageResource.deployAsNewOrUpdate(testCtx(t), newPlan, oldPlan, testPackageIdentity(""))
+
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), string(zarfAPI.ZarfPackageConfig))
+		assert.Contains(t, err.Error(), string(zarfAPI.ZarfInitConfig))
+	}
+	mockPackager.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
+	mockPackager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
+}
+
+func TestDeployAsNewOrUpdate_SignatureFailureDoesNotMutate(t *testing.T) {
+	pkgLayout := markTestPackageSigned(t, newValidLoadPackageResult(t).Layout)
+	packageName := pkgLayout.Definition().Metadata.Name
+
+	mockPackager := &MockPackager{}
+	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(pkgLayout, nil).Once()
+	mockPackageComponentFilter := &MockPackageComponentFilter{}
+
+	oldPlan := NewTestPackageResourceModel(
+		WithDeployedState(),
+		WithDeployedPackageIdentity(packageName),
+		WithPublicKey("test-public-key"),
+		WithComponents([]ComponentModel{NewTestComponentModel("test-required-component-0")}),
+	)
+	newPlan := oldPlan
+	newPlan.Components = componentSliceToSet([]ComponentModel{})
+
+	packageResource := NewPackageResource(nil, mockPackager, mockPackageComponentFilter, nil).(*PackageResource)
+	packageResource.verifyPackageSignatureFunc = func(context.Context, *layout.PackageLayout, zarfSigning.VerifyBlobOptions) error {
+		return errors.New("signature verification failed")
+	}
+
+	_, err := packageResource.deployAsNewOrUpdate(testCtx(t), newPlan, oldPlan, testPackageIdentity(""))
+
+	require.ErrorContains(t, err, "signature verification failed")
+	mockPackager.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything, mock.Anything)
+	mockPackager.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything, mock.Anything)
+}
+
 func TestDeployAsNewOrUpdate_RejectsBetaVariablesBeforeComponentRemoval(t *testing.T) {
 	pkgLayout := newTestPackageLayout(t, zarfAPI.Package{
 		APIVersion: v1beta1.APIVersion,
@@ -4841,6 +5268,7 @@ func TestDeployAsNewOrUpdate_RemovalFailureSkipsUpsert(t *testing.T) {
 	mockCluster.On("NewWithWait", mock.Anything).Return(&cluster, nil)
 
 	mockPackager := &MockPackager{}
+	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(newValidLoadPackageResult(t).Layout, nil).Once()
 	mockPackager.On("GetPackageFromSourceOrCluster", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(zarfPkg, nil)
 	mockPackager.On("Remove", mock.Anything, mock.Anything, mock.Anything).Return(fmt.Errorf("remove failed"))
 	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(newValidLoadPackageResult(t).Layout, nil).Once()
@@ -7424,9 +7852,11 @@ func TestValidateConfiguredPackageValueConflicts(t *testing.T) {
 }
 
 func TestModifyPlan_ConfigValuesFailKnownConflictsWhenPlanValuesAreUnknown(t *testing.T) {
+	mockPackager := &MockPackager{}
+	mockPackager.On("PackageDigest", mock.Anything, mock.Anything, mock.Anything).Return("sha256:resolved", nil).Once()
 	r := NewPackageResource(
 		&udsProviderConfig{ValidatePackagesOnPlan: true},
-		&MockPackager{},
+		mockPackager,
 		nil,
 		nil,
 	).(*PackageResource)
@@ -7602,6 +8032,7 @@ components:
 	setUnknownComputedPackageState(&planModel)
 
 	mockPackager := &MockPackager{}
+	mockPackager.On("PackageDigest", mock.Anything, mock.Anything, mock.Anything).Return("sha256:resolved", nil).Once()
 	mockPackager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(pkgLayout, nil)
 	r := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: true}, mockPackager, nil, nil).(*PackageResource)
 	plan := buildTestPlan(t, r, planModel)
@@ -8541,6 +8972,7 @@ func TestPopulateStateFromDeployedPackage(t *testing.T) {
 	assert.Equal(t, "ZarfPackageConfig", data.Kind.ValueString())
 	assert.Equal(t, "arm64", data.Architecture.ValueString())
 	assert.Equal(t, "custom-namespace", data.Namespace.ValueString())
+	assert.Equal(t, "sha256:abc123", data.SourceDigest.ValueString())
 	assert.Equal(t, []string{"required"}, mustStringSetElements(t, data.OptionalComponents))
 
 	metadata := data.Metadata.Attributes()
@@ -8560,6 +8992,18 @@ func TestPopulateStateFromDeployedPackage(t *testing.T) {
 	require.Len(t, connectStrings, 1)
 	assert.Equal(t, "service", connectStrings[0].Name.ValueString())
 	assert.Equal(t, "service description", connectStrings[0].Description.ValueString())
+}
+
+func TestPopulateStateFromDeployedPackageMissingDigestClearsLegacySourceDigest(t *testing.T) {
+	data := NewTestPackageResourceModel(WithSourceDigest("sha256:planned"))
+	pkg := withPackageDefinition(zarfState.DeployedPackage{Name: "legacy-package"}, zarfAPI.Package{
+		Metadata: zarfAPI.PackageMetadata{Name: "legacy-package", Architecture: runtime.GOARCH},
+	})
+
+	diags := populateStateFromDeployedPackage(&data, pkg)
+
+	require.False(t, diags.HasError(), "%v", diags)
+	assert.True(t, data.SourceDigest.IsNull())
 }
 
 func TestPackageResource_Schema_Timeouts(t *testing.T) {
@@ -9148,6 +9592,7 @@ func TestPackageResource_BetaVariablesAreRejectedDuringPlanning(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			pkgLayout := newTestPackageLayout(t, betaLifecycleTestPackage())
 			packager := &MockPackager{}
+			packager.On("PackageDigest", mock.Anything, mock.Anything, mock.Anything).Return(testDigestA, nil).Once()
 			packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(pkgLayout, nil).Once()
 			r := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: true}, packager, nil, nil).(*PackageResource)
 			model := newCreateLifecycleModel(option)
@@ -9199,6 +9644,7 @@ func TestPackageResource_BetaPlanningAndComponentSelection(t *testing.T) {
 	pkg := betaLifecycleTestPackage()
 	pkgLayout := newTestPackageLayout(t, pkg)
 	packager := &MockPackager{}
+	packager.On("PackageDigest", mock.Anything, mock.Anything, mock.Anything).Return(testDigestA, nil).Once()
 	packager.On("LoadPackage", mock.Anything, mock.Anything, mock.Anything).Return(pkgLayout, nil).Once()
 	r := NewPackageResource(&udsProviderConfig{ValidatePackagesOnPlan: true}, packager, nil, nil).(*PackageResource)
 	model := newCreateLifecycleModel(WithOptionalComponents([]string{"optional"}))

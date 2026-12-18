@@ -164,6 +164,7 @@ func defaultPackageSignatureVerifier(ctx context.Context, pkgLayout *layout.Pack
 type PackageResourceModel struct {
 	ID                    types.String   `tfsdk:"id"`
 	Source                types.String   `tfsdk:"source"`
+	SourceDigest          types.String   `tfsdk:"source_digest"`
 	Architecture          types.String   `tfsdk:"architecture"`
 	Timeouts              timeouts.Value `tfsdk:"timeouts"`
 	SignatureVerification types.Object   `tfsdk:"signature_verification"`
@@ -301,6 +302,10 @@ func (r *PackageResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				Validators: []validator.String{
 					udsValidator.PackageSourceValidator(),
 				},
+			},
+			"source_digest": schema.StringAttribute{
+				MarkdownDescription: "Resolved digest of the desired package source during planning and the package actually deployed after apply or refresh. A digest change triggers an in-place redeployment without changing `source`.",
+				Computed:            true,
 			},
 			"architecture": schema.StringAttribute{
 				MarkdownDescription: "System architecture of the target cluster. Defaults to the provider default architecture.",
@@ -999,6 +1004,36 @@ func (r *PackageResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	}
 
 	plan = normalizeOptionalComponentsPlan(config, plan)
+	validatePackageOnPlan := r.providerConfig == nil || r.providerConfig.ValidatePackagesOnPlan
+	var priorIdentity *deployedPackageIdentity
+	if validatePackageOnPlan {
+		if !req.State.Raw.IsNull() {
+			var state PackageResourceModel
+			resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			identity, complete, err := validatePriorStateIdentity(state)
+			if err != nil {
+				resp.Diagnostics.AddError("Prior package state is inconsistent", identityErrorDetail(err))
+				return
+			}
+			if complete {
+				priorIdentity = &identity
+			}
+		}
+
+		resolvedDigest, err := r.resolvePackageSourceDigest(ctx, plan)
+		if err != nil {
+			resp.Diagnostics.AddAttributeError(
+				path.Root("source"),
+				"Failed to resolve package source digest",
+				err.Error(),
+			)
+			return
+		}
+		plan.SourceDigest = resolvedDigest
+	}
 	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -1021,24 +1056,7 @@ func (r *PackageResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 		return
 	}
 
-	if r.providerConfig == nil || r.providerConfig.ValidatePackagesOnPlan {
-		var priorIdentity *deployedPackageIdentity
-		if !req.State.Raw.IsNull() {
-			var state PackageResourceModel
-			resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-			if resp.Diagnostics.HasError() {
-				return
-			}
-			identity, complete, err := validatePriorStateIdentity(state)
-			if err != nil {
-				resp.Diagnostics.AddError("Prior package state is inconsistent", identityErrorDetail(err))
-				return
-			}
-			if complete {
-				priorIdentity = &identity
-			}
-		}
-
+	if validatePackageOnPlan {
 		// Dynamic values can become wholly unknown in the plan when only some
 		// leaves depend on computed resources. Use configuration values for
 		// plan-time schema validation so known authored leaves are still checked.
@@ -1094,6 +1112,9 @@ func (r *PackageResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 		if resp.Diagnostics.HasError() {
 			return
 		}
+		if !plan.SourceDigest.IsUnknown() && !plan.SourceDigest.Equal(state.SourceDigest) {
+			markDeploymentComputedAttributesUnknown(&plan)
+		}
 		if !plan.OptionalComponents.Equal(state.OptionalComponents) ||
 			!plan.Components.Equal(state.Components) {
 			plan.ConnectStrings = types.SetUnknown(types.ObjectType{AttrTypes: connectStringAttrTypes})
@@ -1102,6 +1123,13 @@ func (r *PackageResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	}
 
 	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+}
+
+func markDeploymentComputedAttributesUnknown(plan *PackageResourceModel) {
+	plan.Version = types.StringUnknown()
+	plan.Metadata = types.ObjectUnknown(packageMetadataAttrTypes)
+	plan.ConnectStrings = types.SetUnknown(types.ObjectType{AttrTypes: connectStringAttrTypes})
+	plan.SetVariables = types.MapUnknown(types.StringType)
 }
 
 // ImportState imports the resource state from an external system.
@@ -1155,6 +1183,11 @@ func (r *PackageResource) loadPackageLayoutFromSource(ctx context.Context, model
 	if err != nil {
 		return nil, err
 	}
+	plannedDigest := r.plannedSourceDigest(model.SourceDigest)
+	packageSource, err = pinOCISourceToDigest(packageSource, plannedDigest)
+	if err != nil {
+		return nil, err
+	}
 	remoteOptions, err := r.getPackageSourceRemoteOptions(ctx, packageSource)
 	if err != nil {
 		return nil, err
@@ -1173,8 +1206,79 @@ func (r *PackageResource) loadPackageLayoutFromSource(ctx context.Context, model
 	if err != nil {
 		return nil, err
 	}
+	if err := verifyLoadedSourceDigest(plannedDigest, pkgLayout); err != nil {
+		if cleanupErr := pkgLayout.Cleanup(); cleanupErr != nil {
+			tflog.Warn(ctx, "failed to cleanup package layout", map[string]any{"error": cleanupErr.Error()})
+		}
+		return nil, err
+	}
 
 	return pkgLayout, nil
+}
+
+func (r *PackageResource) plannedSourceDigest(sourceDigest types.String) types.String {
+	if r.providerConfig != nil && !r.providerConfig.ValidatePackagesOnPlan {
+		return types.StringUnknown()
+	}
+	return sourceDigest
+}
+
+func (r *PackageResource) resolvePackageSourceDigest(ctx context.Context, model PackageResourceModel) (types.String, error) {
+	if model.Source.IsNull() || model.Source.IsUnknown() || model.Architecture.IsNull() || model.Architecture.IsUnknown() {
+		return types.StringUnknown(), nil
+	}
+	if r.packager == nil || r.providerConfig == nil {
+		return types.StringUnknown(), nil
+	}
+
+	packageSource, err := getPackageSource(model, *r.providerConfig)
+	if err != nil {
+		return types.StringUnknown(), fmt.Errorf("could not determine effective package source: %w", err)
+	}
+	remoteOptions, err := r.getPackageSourceRemoteOptions(ctx, packageSource)
+	if err != nil {
+		return types.StringUnknown(), err
+	}
+	digest, err := r.packager.PackageDigest(ctx, packageSource, zarfPackager.PackageDigestOptions{
+		Architecture:  model.Architecture.ValueString(),
+		RemoteOptions: remoteOptions,
+	})
+	if err != nil {
+		return types.StringUnknown(), fmt.Errorf("could not resolve digest for package source %q: %w", packageSource, err)
+	}
+	if digest == "" {
+		return types.StringUnknown(), fmt.Errorf("package source %q resolved to an empty digest", packageSource)
+	}
+	return types.StringValue(digest), nil
+}
+
+func pinOCISourceToDigest(source string, sourceDigest types.String) (string, error) {
+	if !strings.HasPrefix(source, "oci://") || sourceDigest.IsNull() || sourceDigest.IsUnknown() {
+		return source, nil
+	}
+
+	ref, err := registry.ParseReference(strings.TrimPrefix(source, "oci://"))
+	if err != nil {
+		return "", fmt.Errorf("unable to parse package source %q: %w", source, err)
+	}
+	ref.Reference = sourceDigest.ValueString()
+	if err := ref.ValidateReferenceAsDigest(); err != nil {
+		return "", fmt.Errorf("invalid planned source digest %q: %w", sourceDigest.ValueString(), err)
+	}
+	return "oci://" + ref.String(), nil
+}
+
+func verifyLoadedSourceDigest(sourceDigest types.String, pkgLayout *layout.PackageLayout) error {
+	if sourceDigest.IsNull() || sourceDigest.IsUnknown() {
+		return nil
+	}
+	if pkgLayout == nil {
+		return errors.New("loaded package layout is nil")
+	}
+	if actual := pkgLayout.Digest(); actual != sourceDigest.ValueString() {
+		return fmt.Errorf("package source changed after planning: planned digest %q, loaded digest %q; create a new plan before applying", sourceDigest.ValueString(), actual)
+	}
+	return nil
 }
 
 func (r *PackageResource) verifyPackageSignature(ctx context.Context, model PackageResourceModel, pkgLayout *layout.PackageLayout) error {
@@ -1253,8 +1357,6 @@ func (r *PackageResource) removeComponents(ctx context.Context, plan PackageReso
 
 	ctx = r.withOCISchemeNegotiator(ctx)
 
-	namespaceOverride := plan.Namespace.ValueString()
-
 	if err := verifyCanonicalName(pkg.Metadata.Name, identity); err != nil {
 		return err
 	}
@@ -1274,7 +1376,11 @@ func (r *PackageResource) removeComponents(ctx context.Context, plan PackageReso
 		newComponentsToRemove = append(newComponentsToRemove, componentName)
 	}
 
-	if len(newComponentsToRemove) == 0 {
+	return r.removeSelectedComponents(ctx, plan, plan.Namespace.ValueString(), pkg, newComponentsToRemove)
+}
+
+func (r *PackageResource) removeSelectedComponents(ctx context.Context, plan PackageResourceModel, namespaceOverride string, pkg zarfAPI.Package, componentsToRemove []string) error {
+	if len(componentsToRemove) == 0 {
 		return nil
 	}
 	removeValues, err := packageValuesFromModel(plan, "removal")
@@ -1282,7 +1388,7 @@ func (r *PackageResource) removeComponents(ctx context.Context, plan PackageReso
 		return err
 	}
 	// Filter a copy of the verified definition; never fetch the mutable source again.
-	pkg, err = zarfFilters.Apply(pkg, r.packageFilter.ForRemove(newComponentsToRemove))
+	pkg, err = zarfFilters.Apply(pkg, r.packageFilter.ForRemove(componentsToRemove))
 	if err != nil {
 		return fmt.Errorf("could not filter components for removal: %w", err)
 	}
@@ -1294,7 +1400,7 @@ func (r *PackageResource) removeComponents(ctx context.Context, plan PackageReso
 		return fmt.Errorf("could not connect to cluster: %w", err)
 	}
 
-	for _, component := range newComponentsToRemove {
+	for _, component := range componentsToRemove {
 		logging.ComponentSelected(ctx, component)
 	}
 
@@ -1496,14 +1602,22 @@ func (r *PackageResource) deployAsNewOrUpdate(ctx context.Context, plan PackageR
 			tflog.Warn(ctx, "failed to cleanup package layout", map[string]any{"error": cleanupErr.Error()})
 		}
 	}()
-	canonicalName := pkgLayout.Definition().Metadata.Name
+	sourceDefinition := pkgLayout.Definition()
+	canonicalName := sourceDefinition.Metadata.Name
 	if err := verifyCanonicalName(canonicalName, identity); err != nil {
 		return plan, err
+	}
+	if !oldPlan.Kind.IsNull() && !oldPlan.Kind.IsUnknown() && oldPlan.Kind.ValueString() != string(sourceDefinition.Kind) {
+		return plan, fmt.Errorf(
+			"package source kind changed from %q to %q; replace the Terraform resource to deploy the new package",
+			oldPlan.Kind.ValueString(),
+			sourceDefinition.Kind,
+		)
 	}
 	if err := r.verifyPackageSignature(ctx, plan, pkgLayout); err != nil {
 		return plan, err
 	}
-	if err := validatePackageVariables(plan, pkgLayout.Definition()); err != nil {
+	if err := validatePackageVariables(plan, sourceDefinition); err != nil {
 		return plan, err
 	}
 
@@ -1520,14 +1634,52 @@ func (r *PackageResource) deployAsNewOrUpdate(ctx context.Context, plan PackageR
 			componentsToRemove = append(componentsToRemove, name)
 		}
 	}
-	if len(componentsToRemove) > 0 {
-		if err := r.removeComponents(ctx, plan, componentsToRemove, identity, pkgLayout.Definition()); err != nil {
+	previousDigest := oldPlan.SourceDigest.ValueString()
+	if previousDigest == "" {
+		previousDigest = identity.Package.Digest
+	}
+	if digest := pkgLayout.Digest(); digest != "" && previousDigest != "" && digest != previousDigest {
+		if err := r.removeComponentsMissingFromNewPackage(ctx, plan, oldPlan, pkgLayout, identity, definition); err != nil {
+			return plan, err
+		}
+	} else if len(componentsToRemove) > 0 {
+		if err := r.removeComponents(ctx, plan, componentsToRemove, identity, sourceDefinition); err != nil {
 			return plan, err
 		}
 	}
 	plan.Name = types.StringValue(canonicalName)
 	ctx = logging.WithPackageContext(ctx, "", canonicalName, plan.Namespace.ValueString())
 	return r.upsertVerifiedPackage(ctx, plan, pkgLayout)
+}
+
+// Use the verified prior definition for removal actions because the new source
+// may no longer define components that are still deployed.
+func (r *PackageResource) removeComponentsMissingFromNewPackage(
+	ctx context.Context,
+	plan, oldPlan PackageResourceModel,
+	pkgLayout *layout.PackageLayout,
+	identity deployedPackageIdentity,
+	priorDefinition zarfAPI.Package,
+) error {
+	optionalComponents, err := getOptionalComponentsForDeploy(ctx, plan, pkgLayout)
+	if err != nil {
+		return err
+	}
+	desiredDefinition, err := zarfFilters.Apply(pkgLayout.Definition(), r.packageFilter.ForDeploy(optionalComponents))
+	if err != nil {
+		return fmt.Errorf("could not determine components selected from the updated package: %w", err)
+	}
+	desiredComponents := make(map[string]struct{}, len(desiredDefinition.Components))
+	for _, component := range desiredDefinition.Components {
+		desiredComponents[component.Name] = struct{}{}
+	}
+	var componentsToRemove []string
+	for _, component := range identity.Package.DeployedComponents {
+		if _, desired := desiredComponents[component.Name]; !desired {
+			componentsToRemove = append(componentsToRemove, component.Name)
+		}
+	}
+	return r.removeSelectedComponents(ctx, oldPlan, identity.Namespace, priorDefinition, componentsToRemove)
 }
 
 // upsertVerifiedPackage deploys a layout already verified by the caller.
@@ -2327,6 +2479,9 @@ func isStateOnlyUpdate(plan tfsdk.Plan, state tfsdk.State) (bool, error) {
 			return false, fmt.Errorf("unexpected update path: %s", diff.Path)
 		}
 		attributeName := string(name)
+		if attributeName == "source_digest" {
+			return false, nil
+		}
 		if _, ok := stateOnlyAttributes[attributeName]; ok {
 			foundStateOnlyChange = true
 			continue
@@ -2841,6 +2996,9 @@ func (r *PackageResource) populatePackageModelFromLayout(data *PackageResourceMo
 	data.Version = types.StringValue(pkg.Metadata.Version)
 	data.Kind = types.StringValue(string(pkg.Kind))
 	data.Architecture = types.StringValue(getArchitecture(*data, *r.providerConfig))
+	if pkgLayout.Digest() != "" {
+		data.SourceDigest = types.StringValue(pkgLayout.Digest())
+	}
 }
 
 // TODO: Separate deployment information from package metadata and expose native
@@ -2928,6 +3086,11 @@ func populateStateFromDeployedPackage(data *PackageResourceModel, pkg zarfState.
 	data.Architecture = types.StringValue(definition.Metadata.Architecture)
 	if pkg.NamespaceOverride != "" {
 		data.Namespace = types.StringValue(pkg.NamespaceOverride)
+	}
+	if pkg.Digest == "" {
+		data.SourceDigest = types.StringNull()
+	} else {
+		data.SourceDigest = types.StringValue(pkg.Digest)
 	}
 
 	metadata, err := newPackageMetadata(
