@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.10.1](https://github.com/defenseunicorns/terraform-provider-uds/compare/v0.10.0...v0.10.1) (2026-12-18)
+
+
+### Miscellaneous
+
+* **deps:** update application-deps ([#408](https://github.com/defenseunicorns/terraform-provider-uds/issues/408)) ([7b5ebc7](https://github.com/defenseunicorns/terraform-provider-uds/commit/7b5ebc7bdad30c0724d8497a7f979532e71f9787))
+* **deps:** update module github.com/docker/docker-credential-helpers to v0.9.14 ([#416](https://github.com/defenseunicorns/terraform-provider-uds/issues/416)) ([5b4c772](https://github.com/defenseunicorns/terraform-provider-uds/commit/5b4c77235144913a03ee05185c5cccc7fb34eeef))
+* **deps:** update support dependencies to v2.17.0 ([#422](https://github.com/defenseunicorns/terraform-provider-uds/issues/422)) ([7c557f8](https://github.com/defenseunicorns/terraform-provider-uds/commit/7c557f84cfa83e872142d0c434500e9b8bfa2a80))
+* **deps:** update support-deps ([#412](https://github.com/defenseunicorns/terraform-provider-uds/issues/412)) ([df420e9](https://github.com/defenseunicorns/terraform-provider-uds/commit/df420e9396625cf0693c31b5cb6cae5f17c3f143))
+* **deps:** update support-deps ([#420](https://github.com/defenseunicorns/terraform-provider-uds/issues/420)) ([07f9825](https://github.com/defenseunicorns/terraform-provider-uds/commit/07f9825c3b994a0093236cb96749e48ea359fb81))
+* **deps:** update zarf to v1.1.1 ([#417](https://github.com/defenseunicorns/terraform-provider-uds/issues/417)) ([e4c84c5](https://github.com/defenseunicorns/terraform-provider-uds/commit/e4c84c5be677bc7b9cc998eb446434dfe666805d))
+* **deps:** update zarf to v1.2.0 ([#421](https://github.com/defenseunicorns/terraform-provider-uds/issues/421)) ([9470c5f](https://github.com/defenseunicorns/terraform-provider-uds/commit/9470c5fd319027a8d98bfd061360b50137ae3b86))
+
 ## [0.10.0](https://github.com/defenseunicorns/terraform-provider-uds/compare/v0.9.1...v0.10.0) (2026-12-16)
 
 
