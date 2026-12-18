@@ -13,10 +13,14 @@ import (
 
 // Zarf reads rootCmd via go:linkname to copy its flags onto tools monitor.
 // The stub deliberately exposes no K9s flags.
-var rootCmd = &cobra.Command{}
+var rootCmd = &cobra.Command{
+	Use: "k9s",
+	Run: func(_ *cobra.Command, _ []string) {
+		Execute()
+	},
+}
 
-// Execute reports that K9s is unsupported and exits nonzero, as the K9s CLI
-// entry point does on error.
+// Execute reports that K9s is unsupported and exits nonzero.
 func Execute() {
 	fmt.Fprintln(os.Stderr, "K9s is not supported by the UDS provider; use standalone K9s or K9s provided by Zarf or UDS CLI instead")
 	os.Exit(1)
