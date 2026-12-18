@@ -17,7 +17,7 @@ import {
 }
 
 resource "uds_package" "init" {
-  source = "oci://ghcr.io/zarf-dev/packages/v1beta1/init:v1.1.1"
+  source = "oci://ghcr.io/zarf-dev/packages/v1beta1/init:v1.2.0"
 
   signature_verification = {
     keyless = {
